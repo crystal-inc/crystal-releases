@@ -1,0 +1,236 @@
+name: Build Node runtime
+run-name: Node runtime from ${{ inputs.source_ref }}${{ !inputs.publish && ' (build only)' || '' }}
+
+# Crystal's on-device helpers run on Node, which the app installs from release
+# node-runtime-<version> on first launch. The version has one source, Crystal's
+# apps/native/src-tauri/src/local_ai/node_runtime/version: change it on a branch,
+# run this on that branch, then pin the result there with
+# `pnpm --filter native node-runtime sync`.
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Trusted Crystal branch, tag or commit whose node_runtime/version to build
+        required: true
+        default: main
+        type: string
+      publish:
+        description: Publish the release (off builds and keeps the artifacts only)
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  # One publication at a time: the version is only known once the source is read.
+  group: node-runtime
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Check version and source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      version: ${{ steps.source.outputs.version }}
+    steps:
+      - name: Read-only token for the source repository
+        id: source-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.CRYSTAL_RELEASE_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.CRYSTAL_RELEASE_BOT_PRIVATE_KEY }}
+          owner: crystal-inc
+          repositories: crystal
+          permission-contents: read
+      - name: Resolve one source commit
+        id: source
+        env:
+          GH_TOKEN: ${{ steps.source-token.outputs.token }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$SOURCE_REF" =~ ^[A-Za-z0-9._/-]+$ || "$SOURCE_REF" == *..* ]]; then
+            echo "::error::Invalid source ref."
+            exit 1
+          fi
+          commit=$(gh api "repos/crystal-inc/crystal/commits/$SOURCE_REF" --jq .sha)
+          [[ "$commit" =~ ^[a-f0-9]{40}$ ]] || { echo "::error::Unknown source ref."; exit 1; }
+          version=$(gh api "repos/crystal-inc/crystal/contents/apps/native/src-tauri/src/local_ai/node_runtime/version?ref=$commit" --jq .content | base64 --decode | tr -d '[:space:]')
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Refuse an invalid version or an already published runtime
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NODE_VERSION: ${{ steps.source.outputs.version }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$NODE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Version must look like 24.23.0."
+            exit 1
+          fi
+          curl -fsSIo /dev/null "https://nodejs.org/dist/v$NODE_VERSION/SHASUMS256.txt" \
+            || { echo "::error::Node.js $NODE_VERSION is not an official release."; exit 1; }
+          # A published runtime is pinned by shipped apps: never replace it. A draft
+          # left by an interrupted publication is not one; the publish job replaces it.
+          draft=$(gh release view "node-runtime-$NODE_VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || echo missing)
+          if [[ "$PUBLISH" == "true" && "$draft" == "false" ]]; then
+            echo "::error::node-runtime-$NODE_VERSION is already published."
+            exit 1
+          fi
+
+  build:
+    name: Node runtime ${{ needs.prepare.outputs.version }} ${{ matrix.arch }}
+    needs: prepare
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # Each runner builds its own architecture: the build runs the signed node.
+          - runner: macos-26
+            arch: arm64
+          - runner: macos-26-intel
+            arch: x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      CRYSTAL_SOURCE_SHA: ${{ needs.prepare.outputs.commit }}
+    steps:
+      - name: Checkout public distribution tooling
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare directories
+        run: mkdir -p "$RUNNER_TEMP/crystal-source" "$RUNNER_TEMP/node-runtime"
+      - name: Read-only token for the source repository
+        id: source-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.CRYSTAL_RELEASE_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.CRYSTAL_RELEASE_BOT_PRIVATE_KEY }}
+          owner: crystal-inc
+          repositories: crystal
+          permission-contents: read
+      - name: Fetch pinned source without public checkout logs
+        env:
+          SOURCE_READ_TOKEN: ${{ steps.source-token.outputs.token }}
+          CRYSTAL_SOURCE_SUBMODULES: "false"
+        run: bash scripts/ci/private-step.sh Checkout bash "$GITHUB_WORKSPACE/scripts/ci/checkout-source.sh"
+      - name: Setup Node
+        uses: actions/setup-node@v7.0.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install Developer ID signing identity
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_TEAM_ID; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Missing Apple signing configuration: $name"
+              exit 1
+            fi
+          done
+          if [[ "$APPLE_SIGNING_IDENTITY" != "Developer ID Application: "*" ($APPLE_TEAM_ID)" ]]; then
+            echo "::error::Signing identity must be a Developer ID Application certificate from the configured team."
+            exit 1
+          fi
+          certificate="$RUNNER_TEMP/crystal-signing.p12"
+          keychain="$RUNNER_TEMP/crystal-signing.keychain-db"
+          keychain_password=$(openssl rand -hex 32)
+          echo "::add-mask::$keychain_password"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$certificate"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$certificate" -P "$APPLE_CERTIFICATE_PASSWORD" -f pkcs12 -k "$keychain" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
+          security find-identity -v -p codesigning "$keychain" | grep -F -- "\"$APPLE_SIGNING_IDENTITY\"" > /dev/null
+          rm -f "$certificate"
+      - name: Build, sign and check the runtime
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+          ARCH: ${{ matrix.arch }}
+        run: >-
+          bash scripts/ci/private-step.sh Node-runtime
+          node apps/native/scripts/build/nodeRuntime.ts build
+          --arch "$ARCH"
+          --identity "$APPLE_SIGNING_IDENTITY" --out "$RUNNER_TEMP/node-runtime"
+      - name: Upload the archive and its catalog entry
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: node-runtime-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/node-runtime/crystal-node-${{ needs.prepare.outputs.version }}-darwin-${{ matrix.arch }}.tar.xz
+            ${{ runner.temp }}/node-runtime/crystal-node-${{ needs.prepare.outputs.version }}-darwin-${{ matrix.arch }}.tar.xz.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Remove Apple signing credentials
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/crystal-signing.p12"
+          keychain="$RUNNER_TEMP/crystal-signing.keychain-db"
+          if [[ -f "$keychain" ]]; then
+            security list-keychains -d user -s "$HOME/Library/Keychains/login.keychain-db"
+            security delete-keychain "$keychain"
+          fi
+      - name: Remove private checkout and diagnostics
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/crystal-source"
+          rm -f "$RUNNER_TEMP"/crystal-private-*.log
+
+  publish:
+    name: Publish node-runtime-${{ needs.prepare.outputs.version }}
+    needs: [prepare, build]
+    if: inputs.publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download both architectures
+        uses: actions/download-artifact@v8.0.1
+        with:
+          pattern: node-runtime-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/node-runtime
+      - name: Publish the archives and the catalog that pins them
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NODE_VERSION: ${{ needs.prepare.outputs.version }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        working-directory: ${{ runner.temp }}/node-runtime
+        run: |
+          set -euo pipefail
+          arm="crystal-node-$NODE_VERSION-darwin-arm64.tar.xz"
+          x64="crystal-node-$NODE_VERSION-darwin-x64.tar.xz"
+          jq -n --arg version "$NODE_VERSION" --arg team "$APPLE_TEAM_ID" \
+            '{schema: 1, version: $version, team: $team, artifacts: [inputs]}' \
+            "$arm.json" "$x64.json" > catalog.json
+          jq . catalog.json
+          tag="node-runtime-$NODE_VERSION"
+          state=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || echo missing)
+          if [[ "$state" == "false" ]]; then
+            echo "::error::$tag is already published."
+            exit 1
+          elif [[ "$state" == "true" ]]; then
+            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes
+          fi
+          # Upload everything to a draft first: apps can only download the runtime
+          # once the release is public, and by then all three files are present.
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft \
+            --title "Node runtime $NODE_VERSION" --latest=false \
+            --notes "Node.js $NODE_VERSION for Crystal's on-device helpers, re-signed with Crystal's Developer ID. The app installs it on first launch; catalog.json is what Crystal pins (\`pnpm --filter native node-runtime sync\`)." \
+            "$arm" "$x64" catalog.json
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
