@@ -5,15 +5,18 @@ by its catalog from release `node-runtime-<version>` here: the official Node.js
 build for each architecture, re-signed with Crystal's Developer ID and only the
 JIT entitlements, plus npm.
 
-To update Node:
+The version has one source: Crystal's
+`apps/native/src-tauri/src/local_ai/node_runtime/version`. To update Node:
 
-1. Run **Build Node runtime** (`node-runtime.yml`) with the Node.js version.
-   It builds both architectures on their own runners with the build script
-   from the selected Crystal commit, signs them with the existing Developer ID
-   secrets and publishes the archives with `catalog.json`. A published version
-   is never replaced; turn **publish** off to build without releasing.
-2. In Crystal, run `pnpm --filter native node-runtime sync --version <version>`
-   and merge the catalog change. It verifies the published runtime first.
+1. In Crystal, change that line on a branch and push it.
+2. Run **Build Node runtime** (`node-runtime.yml`) with that branch as
+   `source_ref`. It reads the version from the branch, builds both
+   architectures on their own runners with the branch's build script, signs
+   them with the existing Developer ID secrets and publishes the archives with
+   `catalog.json`. A published version is never replaced; turn **publish** off
+   to build without releasing.
+3. On the branch, run `pnpm --filter native node-runtime sync`. It verifies
+   the published runtime for both architectures and writes the catalog. Merge.
 
-Publish before merging: an app whose catalog names an unpublished runtime
-cannot start its AI helpers.
+Until step 3, Crystal's tests fail on purpose: the catalog does not match the
+version yet, so an unpublished runtime cannot be merged.
