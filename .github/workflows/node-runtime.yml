@@ -1,19 +1,16 @@
 name: Build Node runtime
-run-name: Node runtime ${{ inputs.version }}${{ !inputs.publish && ' (build only)' || '' }}
+run-name: Node runtime from ${{ inputs.source_ref }}${{ !inputs.publish && ' (build only)' || '' }}
 
 # Crystal's on-device helpers run on Node, which the app installs from release
-# node-runtime-<version> on first launch. Run this once per Node update; the
-# Crystal repository then pins the published catalog with
-# `pnpm --filter native node-runtime sync --version <version>`.
+# node-runtime-<version> on first launch. The version has one source, Crystal's
+# apps/native/src-tauri/src/local_ai/node_runtime/version: change it on a branch,
+# run this on that branch, then pin the result there with
+# `pnpm --filter native node-runtime sync`.
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: Node.js version without v (an official release, e.g. 24.23.0)
-        required: true
-        type: string
       source_ref:
-        description: Trusted Crystal source branch, tag or commit holding the build script
+        description: Trusted Crystal branch, tag or commit whose node_runtime/version to build
         required: true
         default: main
         type: string
@@ -27,7 +24,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: node-runtime-${{ inputs.version }}
+  # One publication at a time: the version is only known once the source is read.
+  group: node-runtime
   cancel-in-progress: false
 
 jobs:
@@ -37,27 +35,8 @@ jobs:
     timeout-minutes: 5
     outputs:
       commit: ${{ steps.source.outputs.commit }}
+      version: ${{ steps.source.outputs.version }}
     steps:
-      - name: Refuse an invalid version or an already published runtime
-        env:
-          GH_TOKEN: ${{ github.token }}
-          NODE_VERSION: ${{ inputs.version }}
-          PUBLISH: ${{ inputs.publish }}
-        run: |
-          set -euo pipefail
-          if [[ ! "$NODE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Version must look like 24.23.0."
-            exit 1
-          fi
-          curl -fsSIo /dev/null "https://nodejs.org/dist/v$NODE_VERSION/SHASUMS256.txt" \
-            || { echo "::error::Node.js $NODE_VERSION is not an official release."; exit 1; }
-          # A published runtime is pinned by shipped apps: never replace it. A draft
-          # left by an interrupted publication is not one; the publish job replaces it.
-          draft=$(gh release view "node-runtime-$NODE_VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || echo missing)
-          if [[ "$PUBLISH" == "true" && "$draft" == "false" ]]; then
-            echo "::error::node-runtime-$NODE_VERSION is already published."
-            exit 1
-          fi
       - name: Read-only token for the source repository
         id: source-token
         uses: actions/create-github-app-token@v3
@@ -80,10 +59,32 @@ jobs:
           fi
           commit=$(gh api "repos/crystal-inc/crystal/commits/$SOURCE_REF" --jq .sha)
           [[ "$commit" =~ ^[a-f0-9]{40}$ ]] || { echo "::error::Unknown source ref."; exit 1; }
+          version=$(gh api "repos/crystal-inc/crystal/contents/apps/native/src-tauri/src/local_ai/node_runtime/version?ref=$commit" --jq .content | base64 --decode | tr -d '[:space:]')
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Refuse an invalid version or an already published runtime
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NODE_VERSION: ${{ steps.source.outputs.version }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$NODE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Version must look like 24.23.0."
+            exit 1
+          fi
+          curl -fsSIo /dev/null "https://nodejs.org/dist/v$NODE_VERSION/SHASUMS256.txt" \
+            || { echo "::error::Node.js $NODE_VERSION is not an official release."; exit 1; }
+          # A published runtime is pinned by shipped apps: never replace it. A draft
+          # left by an interrupted publication is not one; the publish job replaces it.
+          draft=$(gh release view "node-runtime-$NODE_VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || echo missing)
+          if [[ "$PUBLISH" == "true" && "$draft" == "false" ]]; then
+            echo "::error::node-runtime-$NODE_VERSION is already published."
+            exit 1
+          fi
 
   build:
-    name: Node runtime ${{ matrix.arch }}
+    name: Node runtime ${{ needs.prepare.outputs.version }} ${{ matrix.arch }}
     needs: prepare
     strategy:
       fail-fast: true
@@ -159,20 +160,19 @@ jobs:
       - name: Build, sign and check the runtime
         env:
           APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
-          NODE_VERSION: ${{ inputs.version }}
           ARCH: ${{ matrix.arch }}
         run: >-
           bash scripts/ci/private-step.sh Node-runtime
           node apps/native/scripts/build/nodeRuntime.ts build
-          --version "$NODE_VERSION" --arch "$ARCH"
+          --arch "$ARCH"
           --identity "$APPLE_SIGNING_IDENTITY" --out "$RUNNER_TEMP/node-runtime"
       - name: Upload the archive and its catalog entry
         uses: actions/upload-artifact@v7.0.1
         with:
           name: node-runtime-${{ matrix.arch }}
           path: |
-            ${{ runner.temp }}/node-runtime/crystal-node-${{ inputs.version }}-darwin-${{ matrix.arch }}.tar.xz
-            ${{ runner.temp }}/node-runtime/crystal-node-${{ inputs.version }}-darwin-${{ matrix.arch }}.tar.xz.json
+            ${{ runner.temp }}/node-runtime/crystal-node-${{ needs.prepare.outputs.version }}-darwin-${{ matrix.arch }}.tar.xz
+            ${{ runner.temp }}/node-runtime/crystal-node-${{ needs.prepare.outputs.version }}-darwin-${{ matrix.arch }}.tar.xz.json
           if-no-files-found: error
           retention-days: 7
       - name: Remove Apple signing credentials
@@ -191,8 +191,8 @@ jobs:
           rm -f "$RUNNER_TEMP"/crystal-private-*.log
 
   publish:
-    name: Publish node-runtime-${{ inputs.version }}
-    needs: build
+    name: Publish node-runtime-${{ needs.prepare.outputs.version }}
+    needs: [prepare, build]
     if: inputs.publish
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -208,7 +208,7 @@ jobs:
       - name: Publish the archives and the catalog that pins them
         env:
           GH_TOKEN: ${{ github.token }}
-          NODE_VERSION: ${{ inputs.version }}
+          NODE_VERSION: ${{ needs.prepare.outputs.version }}
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
         working-directory: ${{ runner.temp }}/node-runtime
         run: |
@@ -231,6 +231,6 @@ jobs:
           # once the release is public, and by then all three files are present.
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft \
             --title "Node runtime $NODE_VERSION" --latest=false \
-            --notes "Node.js $NODE_VERSION for Crystal's on-device helpers, re-signed with Crystal's Developer ID. The app installs it on first launch; catalog.json is what Crystal pins (\`pnpm --filter native node-runtime sync --version $NODE_VERSION\`)." \
+            --notes "Node.js $NODE_VERSION for Crystal's on-device helpers, re-signed with Crystal's Developer ID. The app installs it on first launch; catalog.json is what Crystal pins (\`pnpm --filter native node-runtime sync\`)." \
             "$arm" "$x64" catalog.json
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
