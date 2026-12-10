@@ -44,7 +44,7 @@ concurrency:
 env:
   RUSTUP_TOOLCHAIN: 1.96.0
   EMSDK_VERSION: 6.0.0
-  TAURI_CLI_VERSION: 2.11.4
+  TAURI_CLI_VERSION: 2.13.0
 
 jobs:
   prepare:
