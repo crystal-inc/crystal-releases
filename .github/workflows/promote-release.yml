@@ -37,7 +37,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7.0.0
         with:
-          node-version: 24
+          node-version-file: .node-version
           package-manager-cache: false
       - name: Install release tooling
         run: npm ci --ignore-scripts
@@ -69,7 +69,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7.0.0
         with:
-          node-version: 24
+          node-version-file: .node-version
           package-manager-cache: false
       - name: Install notification tooling
         run: npm ci --ignore-scripts
