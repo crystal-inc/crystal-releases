@@ -61,7 +61,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7.0.0
         with:
-          node-version: 24
+          node-version-file: .node-version
           package-manager-cache: false
       - name: Install CI tooling
         run: npm ci --ignore-scripts
@@ -135,14 +135,17 @@ jobs:
         env:
           SOURCE_READ_TOKEN: ${{ steps.source-token.outputs.token }}
         run: bash scripts/ci/private-step.sh Checkout bash "$GITHUB_WORKSPACE/scripts/ci/checkout-source.sh"
+      - name: Read the source's pinned pnpm
+        id: pnpm-version
+        run: echo "version=$(jq -r '.packageManager | sub("^pnpm@"; "")' "$RUNNER_TEMP/crystal-source/package.json")" >> "$GITHUB_OUTPUT"
       - name: Setup pnpm
         uses: pnpm/action-setup@v6.1.0
         with:
-          version: 9.15.9
+          version: ${{ steps.pnpm-version.outputs.version }}
       - name: Setup portable Node
-        uses: actions/setup-node@v7.0.0
+        uses: actions/setup-node@v7.2.0
         with:
-          node-version: 24
+          node-version-file: ${{ runner.temp }}/crystal-source/.node-version
           package-manager-cache: false
       - name: Setup Python for installer tooling
         uses: actions/setup-python@v7.1.0
@@ -159,8 +162,8 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: ${{ runner.temp }}/crystal-pnpm-store
-          key: public-pnpm-${{ runner.os }}-${{ runner.arch }}-9.15.9-v1-${{ steps.dependencies.outputs.pnpm_key }}
-          restore-keys: public-pnpm-${{ runner.os }}-${{ runner.arch }}-9.15.9-v1-
+          key: public-pnpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.pnpm-version.outputs.version }}-v1-${{ steps.dependencies.outputs.pnpm_key }}
+          restore-keys: public-pnpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.pnpm-version.outputs.version }}-v1-
       - name: Fetch packages in isolation from application source
         if: steps.dependencies.outputs.pnpm_public == 'true' && steps.pnpm-cache.outputs.cache-hit != 'true'
         run: bash scripts/ci/private-step.sh Registry-packages bash "$GITHUB_WORKSPACE/scripts/ci/fetch-public-packages.sh"
@@ -348,7 +351,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7.0.0
         with:
-          node-version: 24
+          node-version-file: .node-version
           package-manager-cache: false
       - name: Install release tooling
         run: npm ci --ignore-scripts
