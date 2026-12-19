@@ -1,24 +1,24 @@
 {
   "schemaVersion": 1,
-  "version": "1.0.1",
+  "version": "1.0.8",
   "installationPolicy": {
     "kind": "automatic"
   },
   "platforms": {
     "darwin-aarch64": {
-      "url": "https://github.com/crystal-inc/crystal-releases/releases/download/latest-42543014888/Crystal_1.0.1_darwin-aarch64.app.tar.gz",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTOFBzeGNuZTV4QXd4Qk4yTVRDcXRHdVpiTytCYytva2xna0J6MjNVZk1CVGZYWkhmMGJiNzhlVk14MnR5STdnbDZqNTBQSFhXV2xRb3FBSTNHVUM1YVlzNi96SWdDOHdVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk0MTg3ODY4CWZpbGU6Q3J5c3RhbF8xLjAuMV9kYXJ3aW4tYWFyY2g2NC5hcHAudGFyLmd6Ck0xdGVZQjBNaVM0L3kyZE1UMWQ0UHMwZXZ1R3VpSy9kOE5KbXdmcU9rQ0VXT0FkMkd3NGZoQzJNclJxa1hOT1JCMzFhTmFaUDlXR0crT2dYbEtYbUJBPT0K",
-      "sha256": "74e4f08fd2a5ee2b3681b2b4e96ab8a701b2577c2f037e61640da2bfc4a117c6",
-      "size": 202415339
+      "url": "https://github.com/crystal-inc/crystal-releases/releases/download/latest-50522932068/Crystal_1.0.8_darwin-aarch64.app.tar.gz",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTOFBzeGNuZTV4QXprUzc5S05CbVhRN2UzalJ4cmJ5WGpMMVA5bGZONjhGaDFOSDlzdVR0eEhrQkVWUWhCbUl0ZmRIU0ZkWHB6ZEM1T2Z5SEpVcFhjejlpNkRRUkg2Y1FVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NzA1ODYyCWZpbGU6Q3J5c3RhbF8xLjAuOF9kYXJ3aW4tYWFyY2g2NC5hcHAudGFyLmd6CnRZQWhRWjVOU2hNaUhDSWluMk0wWTFTelFvaFVLbWJaeTNWYWNvcEJEaXNnbDJQdFVEZWdyYndXcVNjdkI2N3NEdkhMZ25XNUFLTTA0WHpMSTAyb0RnPT0K",
+      "sha256": "43f6fc9cddf6db6a741e5591549f8e00d54c28d473f7bff1070a80c28cb9d529",
+      "size": 52900856
     },
     "darwin-x86_64": {
-      "url": "https://github.com/crystal-inc/crystal-releases/releases/download/latest-42543014888/Crystal_1.0.1_darwin-x86_64.app.tar.gz",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTOFBzeGNuZTV4QTZrYkxxSlJxRmVQV3FkZ1UzTS8yRGo1VHlnallSQ1JBV2drdUlKNS9pMTA2R2lnZXpJZVF1ZjNPaDF5LzBBMlBETDNKcy9LQ0swQ1FOanNmaHBMeHdFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk0MTg5Mjg1CWZpbGU6Q3J5c3RhbF8xLjAuMV9kYXJ3aW4teDg2XzY0LmFwcC50YXIuZ3oKc2dGcy80OHZuT2VHSW1OeHg0NE41WDZRVU9GMTZuNUdpKzh3dDNmalprOTNwNXZMMDFNVDBGMURGMTdpc0orSTdXbDhxNWdpdXFBeGZza21LemtPQ2c9PQo=",
-      "sha256": "c5d562e53022b7db2fb9f30110c9c1349927beb109e7281045b36e1f07fb2aa0",
-      "size": 206201204
+      "url": "https://github.com/crystal-inc/crystal-releases/releases/download/latest-50522932068/Crystal_1.0.8_darwin-x86_64.app.tar.gz",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTOFBzeGNuZTV4QTEzNVdDMVd6UWgzUFhYdEd1SHdWdkF0dnlZRkUvaGw5blI0S0xsYlJnTGxMblVGMUlQMzBxNGtpQXd3QktPN1Bpd004MExJcFRNS0ZhWVhjdFRsZFFNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NzA5OTIzCWZpbGU6Q3J5c3RhbF8xLjAuOF9kYXJ3aW4teDg2XzY0LmFwcC50YXIuZ3oKUjhweGZaWGlvbEE3ZkQ4YUhycjBySHkvOTV1Y3VhTUJ3Q0p4cFJ4NkE0RVdGbVNJdEV6a211MW9RQmZPamVjUzgrRFBkVFVZR3plV2VzK1B6TTIzQ3c9PQo=",
+      "sha256": "5c885a10bcf7f311be16a2d1be7309ef0b4bacbe3ec480a9593b523da1535afb",
+      "size": 54728312
     }
   },
   "channel": "latest",
-  "buildId": "42543014888",
-  "releaseTag": "latest-42543014888"
+  "buildId": "50522932068",
+  "releaseTag": "latest-50522932068"
 }
