@@ -1,5 +1,6 @@
-import { execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -52,7 +53,7 @@ const json = (value: unknown) => `${JSON.stringify(value, null, 2)}\n`;
 /** GitHub-specific transport; promotion rules do not depend on GitHub storage. */
 interface GithubReleaseDependencies {
   readonly fetch?: typeof fetch;
-  readonly gh?: (args: readonly string[]) => void;
+  readonly gh?: (args: readonly string[]) => void | Promise<void>;
 }
 
 export class GithubReleaseRepository implements ReleaseRepository {
@@ -116,16 +117,24 @@ export class GithubReleaseRepository implements ReleaseRepository {
       : this.api(`${repositoryPath}/releases/${release.databaseId}`);
   }
 
-  private gh(args: readonly string[]): void {
+  /**
+   * Transfers can take most of a minute. Waiting synchronously would stop the
+   * event loop, so a keep-alive connection GitHub closes meanwhile would look
+   * open and fail the next request.
+   */
+  private async gh(args: readonly string[]): Promise<void> {
     if (this.dependencies.gh) {
-      this.dependencies.gh(args);
+      await this.dependencies.gh(args);
       return;
     }
-    execFileSync("gh", args, {
+    const child = spawn("gh", args, {
       stdio: "inherit",
       env: { ...process.env, GH_TOKEN: this.token },
       timeout: 120_000,
     });
+    const [code, signal] = await once(child, "close");
+    if (code !== 0)
+      throw new Error(`gh ${args[0]} ${args[1]} failed (${signal ?? code})`);
   }
 
   async current(channel: ReleaseChannel): Promise<string> {
@@ -158,7 +167,7 @@ export class GithubReleaseRepository implements ReleaseRepository {
       );
     const directory = await mkdtemp(join(tmpdir(), "crystal-promotion-"));
     try {
-      this.gh([
+      await this.gh([
         "release",
         "download",
         tag,
@@ -186,7 +195,7 @@ export class GithubReleaseRepository implements ReleaseRepository {
           "Release metadata does not match the selected channel and build",
         );
       const assets = releaseAssets(build);
-      this.gh([
+      await this.gh([
         "release",
         "download",
         tag,
@@ -257,7 +266,7 @@ export class GithubReleaseRepository implements ReleaseRepository {
         json(this.manifest(build, channel)),
       );
       if (existing === null) {
-        this.gh([
+        await this.gh([
           "release",
           "create",
           tag,
@@ -294,7 +303,7 @@ export class GithubReleaseRepository implements ReleaseRepository {
       }
       // Resume interrupted uploads without replacing any asset, even in a draft.
       if (missing.length)
-        this.gh(["release", "upload", tag, "--repo", repository, ...missing]);
+        await this.gh(["release", "upload", tag, "--repo", repository, ...missing]);
       const draft = releaseSchema.parse(await this.release(tag));
       if (
         !draft.draft ||

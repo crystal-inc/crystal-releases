@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { GithubReleaseRepository } from "../githubReleases.ts";
@@ -274,4 +275,41 @@ test("a published release is verified again and never overwritten on retry", asy
   });
   await repository.publish(build, channel, artifacts);
   assert.deepEqual(writes, ["contents/channels/nightly.json"]);
+});
+
+test("a GitHub transfer leaves the event loop running", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "crystal-gh-"));
+  const path = process.env.PATH;
+  writeFileSync(join(directory, "gh"), "#!/bin/sh\nsleep 0.3\nexit 3\n", {
+    mode: 0o755,
+  });
+  process.env.PATH = `${directory}:${path}`;
+  let ticks = 0;
+  const timer = setInterval(() => ticks++, 10);
+  try {
+    const repository = new GithubReleaseRepository("test-token", {
+      fetch: async (url) =>
+        String(url).endsWith("/graphql")
+          ? Response.json({
+              data: {
+                repository: {
+                  release: { databaseId: 1, tagName: "nightly-123" },
+                },
+              },
+            })
+          : Response.json({
+              id: 1,
+              draft: false,
+              prerelease: true,
+              tag_name: "nightly-123",
+              assets: [],
+            }),
+    });
+    await assert.rejects(repository.read("nightly", "123"), /failed \(3\)/u);
+    assert.ok(ticks > 3);
+  } finally {
+    clearInterval(timer);
+    process.env.PATH = path;
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
