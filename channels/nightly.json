@@ -1,24 +1,24 @@
 {
   "schemaVersion": 1,
-  "version": "1.0.18",
+  "version": "1.0.19",
   "installationPolicy": {
     "kind": "automatic"
   },
   "platforms": {
     "darwin-aarch64": {
-      "url": "https://github.com/crystal-inc/crystal-releases/releases/download/nightly-53000814073/Crystal_1.0.18_darwin-aarch64.app.tar.gz",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTOFBzeGNuZTV4QTlMSDlkSEtiRVFTakdXK0RSTDdHMEtZMW52cGRweUhVdnNra0Q5aXg4enBoNTZabEpBaFZ3a0x5SGFTcEpkYmlBVnJhVWpxamtDai9oaFBMM0RFbVFNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzM2NjA5CWZpbGU6Q3J5c3RhbF8xLjAuMThfZGFyd2luLWFhcmNoNjQuYXBwLnRhci5negpoQlQvUjB3Y1c2RE04cEl1Rm1RamJkalY5cjNSZzdRUml4cjFpSFlqRWJ2SDJtak9NeGw2T01QUTNPR2hjck1NeFFTMmdsNHZoWU5IUGxQQUVUeFdCQT09Cg==",
-      "sha256": "dad64b98e2928fe6eb7dd8a85dafe6177b422756e7a45c7503d304220e386804",
-      "size": 55934148
+      "url": "https://github.com/crystal-inc/crystal-releases/releases/download/nightly-53121195451/Crystal_1.0.19_darwin-aarch64.app.tar.gz",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTOFBzeGNuZTV4QTdKcklvckpqeEk3TnYyeEVSVlJjb0JhQ3N4R3RRc3AwaklZR3ZMbHFFUjQxWVJYS1c5N3Z1Y00wM1hGbzYzYkRGeVRTTUIvdUR4ZGdyVWVmRXNlMHdvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4Nzk3NjM0CWZpbGU6Q3J5c3RhbF8xLjAuMTlfZGFyd2luLWFhcmNoNjQuYXBwLnRhci5negpOVG92YjJLTnB6YTRMWTRZMFB0Y0Y2Q1JzYVA3bDJVU0lSNXJ1enBESDExeWdnRVdDQmoyWGg2SHlyL2g1a2pWVXFxZWpWRjN0K3RJbVZ5ZzNDY1RCQT09Cg==",
+      "sha256": "caa9949c06adfdff19d3b77f9b495274b20db69ba5f6ca9e5a9029ab6bcb30d6",
+      "size": 55948252
     },
     "darwin-x86_64": {
-      "url": "https://github.com/crystal-inc/crystal-releases/releases/download/nightly-53000814073/Crystal_1.0.18_darwin-x86_64.app.tar.gz",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTOFBzeGNuZTV4QTd4NDU0VmtSS2J6blYrcnFuWG9MSVJsV1dLREpkYXBHNWEyMjA3ZkprVlM4S21jV21qNmRYYmhuRk1xbGJiUVZKdi9uVVJQZjV0TjhJc0h6Q1dIWVFzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzM5ODUwCWZpbGU6Q3J5c3RhbF8xLjAuMThfZGFyd2luLXg4Nl82NC5hcHAudGFyLmd6Cll6Q2FpRWVHNW1QTXZ6ZGxrRk1WS1B6aTJvVjh3RlJQcnNrMG9aakZWQXM4UzdEbG41U1FDUGJJalZDMlUwUk5GRTloa2lLWmFZK3lYM2tUU1Y0OUJ3PT0K",
-      "sha256": "dad26e0841849eca514776820cf50f00f60c798516288360d32e5cba4df87ef3",
-      "size": 57835535
+      "url": "https://github.com/crystal-inc/crystal-releases/releases/download/nightly-53121195451/Crystal_1.0.19_darwin-x86_64.app.tar.gz",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTOFBzeGNuZTV4QTU1YVdGU1l0Rk0vMGlNWi8yZUM2bTFxWHArcXllOERHMmQ4Nmx6blNOYjJQZkVhcFZDTTZIVWludWEzQnhReWZuRlVzUWt6N1NkemkreFh5UE5YVnc0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4ODAxOTA4CWZpbGU6Q3J5c3RhbF8xLjAuMTlfZGFyd2luLXg4Nl82NC5hcHAudGFyLmd6ClhKREQ4TmxmcE5abnZpcDcwNjdaMEJ3a3ZlbkZ3VEc2VExLZWtOVzduMVZDVklRNSt0Z3dha0k2M085c0ptcFYvQlI0bHNIbE1ya2NMKzgwUlRWQ0J3PT0K",
+      "sha256": "3d54bcb746bd2dd14cd0091215979d190c09d0e2915fc824fc8aa2e4a0745a70",
+      "size": 57842608
     }
   },
   "channel": "nightly",
-  "buildId": "53000814073",
-  "releaseTag": "nightly-53000814073"
+  "buildId": "53121195451",
+  "releaseTag": "nightly-53121195451"
 }
