@@ -9,73 +9,40 @@ import {
 
 import { build, bytes, nightly, artifacts } from "./fixtures.ts";
 
-test("normal promotion preserves the build through nightly, latest and stable", () => {
-  const latest = requirePromotion({
-    target: "latest",
-    sourceRecord: nightly,
-    build,
-    actor: "maintainer",
-  });
-  const stable = requirePromotion({
-    target: "stable",
-    sourceRecord: latest.channel,
-    build: latest.build,
-    actor: "maintainer",
-  });
-  assert.deepEqual(latest.build, build);
-  assert.deepEqual(stable.build, build);
-  assert.equal(stable.channel.sourceChannel, "latest");
-  assert.equal(stable.channel.buildId, "123");
-});
-
-test("stable defaults to latest and allows nightly only when explicitly selected", () => {
-  assert.throws(() =>
-    requirePromotion({
-      target: "stable",
-      sourceRecord: nightly,
-      build,
-      actor: "maintainer",
-    }),
-  );
-  const stable = requirePromotion({
-    target: "stable",
-    source: "nightly",
-    sourceRecord: nightly,
-    build,
-    actor: "maintainer",
-  });
-  assert.equal(stable.channel.sourceChannel, "nightly");
-  assert.deepEqual(stable.build, build);
-});
-
-test("source selection never bypasses build identity or installer verification", () => {
-  assert.throws(() =>
-    requirePromotion({
-      target: "stable",
-      source: "nightly",
-      sourceRecord: { ...nightly, buildId: "124" },
-      build,
-      actor: "maintainer",
-    }),
-  );
+test("only verified v2 Nightlies can be promoted to Stable", () => {
   const result = requirePromotion({
-    target: "latest",
     sourceRecord: nightly,
     build,
     actor: "maintainer",
   });
+  assert.equal(result.channel.channel, "stable");
+  assert.equal(result.channel.sourceChannel, "nightly");
+  assert.deepEqual(result.build, build);
+  for (const source of [
+    { ...nightly, channel: "latest", sourceChannel: "nightly" },
+    { ...nightly, channel: "stable", sourceChannel: "latest" },
+    { ...nightly, buildId: "124" },
+  ])
+    assert.throws(() =>
+      requirePromotion({ sourceRecord: source, build, actor: "maintainer" }),
+    );
+  const legacy = {
+    ...build,
+    buildNumber: undefined,
+    nightlyNumber: undefined,
+    buildDate: undefined,
+    decisionPublicKey: undefined,
+  };
+  assert.throws(() =>
+    requirePromotion({
+      sourceRecord: nightly,
+      build: legacy,
+      actor: "maintainer",
+    }),
+  );
   verifyAsset(bytes, result.build.installers.aarch64);
   assert.throws(() =>
     verifyAsset(Buffer.from("modified app"), result.build.installers.aarch64),
-  );
-  assert.throws(() =>
-    requirePromotion({
-      target: "latest",
-      source: "latest",
-      sourceRecord: result.channel,
-      build,
-      actor: "maintainer",
-    }),
   );
 });
 
@@ -88,7 +55,6 @@ test("invalid build records and unrelated source channels cannot be promoted", (
   ])
     assert.throws(() =>
       requirePromotion({
-        target: "latest",
         sourceRecord: nightly,
         build: invalid,
         actor: "maintainer",
@@ -96,7 +62,6 @@ test("invalid build records and unrelated source channels cannot be promoted", (
     );
   assert.throws(() =>
     requirePromotion({
-      target: "latest",
       sourceRecord: { ...nightly, channel: "stable", sourceChannel: "latest" },
       build,
       actor: "maintainer",
@@ -109,7 +74,6 @@ test("build IDs reject whitespace, path fragments and option-like values at the 
     const candidate = { ...build, buildId };
     assert.throws(() =>
       requirePromotion({
-        target: "latest",
         sourceRecord: { ...nightly, buildId },
         build: candidate,
         actor: "maintainer",

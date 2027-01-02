@@ -4,7 +4,7 @@ import {
   buildRecordSchema,
   channelRecordSchema,
   requirePromotion,
-  promotionSource,
+  identitySchema,
   versionSchema,
   signatureSchema,
   verifyAsset,
@@ -16,7 +16,6 @@ import {
 } from "./channels.ts";
 
 export interface ReleaseRepository {
-  current(channel: ReleaseChannel): Promise<string>;
   read(
     channel: ReleaseChannel,
     buildId: string,
@@ -34,46 +33,36 @@ export interface ReleaseRepository {
   ): Promise<void>;
 }
 
-/** Both normal and direct stable promotion use the same artifact verification. */
-export async function promoteBuild(
-  input: Readonly<{
-    target: "latest" | "stable";
-    source?: "nightly" | "latest";
-    buildId?: string;
-    actor: string;
-  }>,
-  repository: ReleaseRepository,
-): Promise<void> {
-  const source = promotionSource(input.target, input.source);
-  const buildId = input.buildId ?? (await repository.current(source));
-  const selected = await repository.read(source, buildId);
+export async function preparePromotion(
+  buildId: string,
+  actor: string,
+  repository: Pick<ReleaseRepository, "read">,
+) {
+  const selected = await repository.read("nightly", buildId);
   const promotion = requirePromotion({
-    target: input.target,
-    source,
     sourceRecord: selected.channel,
     build: selected.build,
-    actor: input.actor,
+    actor,
   });
   if (promotion.build.buildId !== buildId)
     throw new Error("Repository returned a different build");
   verifyArtifacts(promotion.build, selected.artifacts);
-  await repository.publish(
-    promotion.build,
-    promotion.channel,
-    selected.artifacts,
-  );
+  return { ...promotion, artifacts: selected.artifacts };
 }
 
-export async function publishNightly(
+export async function prepareNightly(
   input: Readonly<{
     buildId: string;
+    buildDate: string;
+    buildNumber: number;
+    nightlyNumber: number;
+    decisionPublicKey: string;
     version: string;
     sourceCommit: string;
     actor: string;
     directory: string;
   }>,
-  repository: ReleaseRepository,
-): Promise<void> {
+) {
   const version = versionSchema.parse(input.version);
   const readArchitecture = async (arch: "aarch64" | "x86_64") => {
     const stem = `Crystal_${version}_darwin-${arch}`;
@@ -128,7 +117,7 @@ export async function publishNightly(
   ]);
   const build = buildRecordSchema.parse({
     schemaVersion: 1,
-    buildId: input.buildId,
+    ...identitySchema.parse(input),
     version,
     sourceCommit: input.sourceCommit,
     installers: { aarch64: arm.installer, x86_64: intel.installer },
@@ -143,5 +132,5 @@ export async function publishNightly(
   });
   const artifacts = { ...arm.artifacts, ...intel.artifacts };
   verifyArtifacts(build, artifacts);
-  await repository.publish(build, channel, artifacts);
+  return { build, channel, artifacts };
 }

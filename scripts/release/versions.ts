@@ -18,3 +18,12 @@ export function bumpVersion(version: string, bump: VersionBump): string {
       return `${major + 1n}.0.0`;
   }
 }
+
+export function compareVersions(left: string, right: string): number {
+  const other = versionSchema.parse(right).split(".").map(BigInt);
+  for (const [index, part] of versionSchema.parse(left).split(".").entries()) {
+    const difference = BigInt(part) - other[index]!;
+    if (difference) return difference > 0n ? 1 : -1;
+  }
+  return 0;
+}

@@ -4,15 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       build_kind:
-        description: Test artifacts only, or publish a nightly
+        description: Private Preview draft or published Nightly
         required: true
-        default: test
+        default: preview
         type: choice
         options:
-          - test
+          - preview
           - nightly
       bump:
-        description: Nightly version bump (ignored for test builds)
+        description: Next version bump (first Nightly after promotion only)
         required: true
         default: patch
         type: choice
@@ -21,14 +21,9 @@ on:
           - minor
           - major
       source_ref:
-        description: Trusted Crystal source branch, tag or commit
+        description: Trusted Crystal source (Preview requires main or a protected branch)
         required: true
         default: main
-        type: string
-      version:
-        description: Test installer version without v (ignored for nightly)
-        required: true
-        default: "0.1.0"
         type: string
   repository_dispatch:
     types: [crystal-native-build]
@@ -37,7 +32,7 @@ permissions:
   contents: read
 
 concurrency:
-  # Finish publication before the next nightly reads and bumps its version.
+  # Serialize Nightly build jobs. Channel changes use a separate short-lived lock.
   group: native-build-${{ (github.event.client_payload.build_kind == 'nightly' || github.event.inputs.build_kind == 'nightly') && 'nightly-main' || github.run_id }}
   cancel-in-progress: false
 
@@ -48,6 +43,13 @@ env:
 
 jobs:
   prepare:
+    if: github.repository == 'crystal-inc/crystal-releases' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: ${{ (github.event.client_payload.build_kind == 'nightly' || github.event.inputs.build_kind == 'nightly') && 'release-channels' || github.run_id }}
+      cancel-in-progress: false
     name: Verify source and release bot access
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -55,9 +57,16 @@ jobs:
       commit: ${{ steps.request.outputs.commit }}
       version: ${{ steps.request.outputs.version }}
       kind: ${{ steps.request.outputs.kind }}
+      preview_id: ${{ steps.request.outputs.preview_id }}
+      preview_attempt: ${{ steps.request.outputs.preview_attempt }}
+      review: ${{ steps.request.outputs.review }}
+      nightly_number: ${{ steps.request.outputs.nightly_number }}
+      build_number: ${{ steps.request.outputs.build_number }}
+      build_date: ${{ steps.request.outputs.build_date }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
+          ref: main
           persist-credentials: false
       - uses: actions/setup-node@v7.0.0
         with:
@@ -71,7 +80,7 @@ jobs:
           npm test
       - name: Read-only token for source repositories
         id: source-token
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.CRYSTAL_RELEASE_BOT_CLIENT_ID }}
           private-key: ${{ secrets.CRYSTAL_RELEASE_BOT_PRIVATE_KEY }}
@@ -83,12 +92,38 @@ jobs:
         env:
           RELEASE_APP_SLUG: ${{ steps.source-token.outputs.app-slug }}
           SOURCE_READ_TOKEN: ${{ steps.source-token.outputs.token }}
-          CHANNEL_READ_TOKEN: ${{ github.token }}
+          CHANNEL_TOKEN: ${{ github.token }}
+          CRYSTAL_RELEASE_DECISION_PUBLIC_KEY: ${{ vars.CRYSTAL_RELEASE_DECISION_PUBLIC_KEY }}
         run: npm run ci -- request
+
+  review-preview:
+    name: Review protected branch at ${{ needs.prepare.outputs.commit }}
+    needs: prepare
+    if: needs.prepare.outputs.kind == 'preview' && needs.prepare.outputs.review == 'true'
+    environment: release-preview
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      # An absent environment is auto-created without required reviewers.
+      # Require approval for this exact SHA, including on a re-run.
+      - name: Require an environment review for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" |
+            jq -e --arg sha "$COMMIT" 'any(.[]; .state == "approved" and .comment == $sha and any(.environments[]; .name == "release-preview"))' >/dev/null
 
   build:
     name: macOS ${{ matrix.arch }}
-    needs: prepare
+    needs: [prepare, review-preview]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      (needs.prepare.outputs.kind == 'nightly' ||
+        (needs.prepare.outputs.kind == 'preview' &&
+          (needs.prepare.outputs.review == 'false' || needs.review-preview.result == 'success')))
     strategy:
       fail-fast: false
       matrix:
@@ -105,6 +140,7 @@ jobs:
       CRYSTAL_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
       CRYSTAL_SOURCE_SHA: ${{ needs.prepare.outputs.commit }}
       CRYSTAL_BUILD_ARCH: ${{ matrix.arch }}
+      CRYSTAL_BUILD_KIND: ${{ needs.prepare.outputs.kind }}
       # SDK configuration; collection still requires per-user privacy permission.
       VITE_ANALYTICS_MODE: ${{ vars.VITE_ANALYTICS_MODE || 'local' }}
       VITE_POSTHOG_KEY: ${{ vars.VITE_POSTHOG_KEY }}
@@ -118,13 +154,28 @@ jobs:
         uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+      - name: Set Nightly identity for packaging and artifact verification
+        if: needs.prepare.outputs.kind == 'nightly'
+        env:
+          PUBLIC_KEY: ${{ vars.CRYSTAL_RELEASE_DECISION_PUBLIC_KEY }}
+          NIGHTLY_NUMBER: ${{ needs.prepare.outputs.nightly_number }}
+          BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
+          BUILD_DATE: ${{ needs.prepare.outputs.build_date }}
+        run: |
+          {
+            echo "CRYSTAL_RELEASE_BUILD_ID=$GITHUB_RUN_ID"
+            echo "CRYSTAL_RELEASE_NIGHTLY_NUMBER=$NIGHTLY_NUMBER"
+            echo "CRYSTAL_RELEASE_BUILD_NUMBER=$BUILD_NUMBER"
+            echo "CRYSTAL_RELEASE_BUILD_DATE=$BUILD_DATE"
+            echo "CRYSTAL_RELEASE_DECISION_PUBLIC_KEY=$PUBLIC_KEY"
+          } >> "$GITHUB_ENV"
       - name: Set artifact directory
         run: |
           echo "CRYSTAL_RELEASE_OUTPUT=$RUNNER_TEMP/crystal-release" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/crystal-source"
       - name: Read-only token for source repositories
         id: source-token
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.CRYSTAL_RELEASE_BOT_CLIENT_ID }}
           private-key: ${{ secrets.CRYSTAL_RELEASE_BOT_PRIVATE_KEY }}
@@ -135,6 +186,9 @@ jobs:
         env:
           SOURCE_READ_TOKEN: ${{ steps.source-token.outputs.token }}
         run: bash scripts/ci/private-step.sh Checkout bash "$GITHUB_WORKSPACE/scripts/ci/checkout-source.sh"
+      - name: Require Preview-aware packaging before signing
+        if: needs.prepare.outputs.kind == 'preview'
+        run: grep -q 'CRYSTAL_RELEASE_VARIANT' "$RUNNER_TEMP/crystal-source/apps/native/scripts/release/distributeMacos.ts"
       - name: Read the source's pinned pnpm
         id: pnpm-version
         run: echo "version=$(jq -r '.packageManager | sub("^pnpm@"; "")' "$RUNNER_TEMP/crystal-source/package.json")" >> "$GITHUB_OUTPUT"
@@ -153,6 +207,18 @@ jobs:
           python-version: "3.14"
       - name: Install CI tooling
         run: npm ci --ignore-scripts
+      - name: Install Preview provisioning profile
+        if: needs.prepare.outputs.kind == 'preview'
+        env:
+          APPLE_PROVISIONING_PROFILE_BASE64: ${{ secrets.PREVIEW_PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          set -euo pipefail
+          npm run ci -- apple-profile
+          appid=$(security cms -D -i "$RUNNER_TEMP/crystal-signing.provisionprofile" | plutil -extract Entitlements.com\\.apple\\.application-identifier raw -)
+          if [[ "$appid" != *.com.crystal.design.preview ]]; then
+            echo "::error::Preview needs its own Developer ID provisioning profile."
+            exit 1
+          fi
       - name: Prepare dependency cache fingerprints
         id: dependencies
         run: npm run ci -- cache
@@ -249,7 +315,8 @@ jobs:
         run: bash scripts/ci/private-step.sh Types pnpm --dir apps/native exec tsc -p tsconfig.node.json --noEmit
       - name: Check native lifecycle and release metadata
         run: bash scripts/ci/private-step.sh Tests pnpm --dir apps/native exec vitest run --config vitest.release.config.ts
-      - name: Install Developer ID provisioning profile
+      - name: Install production Developer ID provisioning profile
+        if: needs.prepare.outputs.kind == 'nightly'
         env:
           APPLE_PROVISIONING_PROFILE_BASE64: ${{ secrets.APPLE_PROVISIONING_PROFILE_BASE64 }}
         run: npm run ci -- apple-profile
@@ -261,34 +328,23 @@ jobs:
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-        run: |
-          set -euo pipefail
-          umask 077
-          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_TEAM_ID APPLE_ID APPLE_PASSWORD; do
-            if [[ -z "${!name}" ]]; then
-              echo "::error::Missing Apple signing configuration: $name"
-              exit 1
-            fi
-          done
-          if [[ "$APPLE_SIGNING_IDENTITY" != "Developer ID Application: "*" ($APPLE_TEAM_ID)" ]]; then
-            echo "::error::Signing identity must be a Developer ID Application certificate from the configured team."
-            exit 1
-          fi
-          certificate="$RUNNER_TEMP/crystal-signing.p12"
-          keychain="$RUNNER_TEMP/crystal-signing.keychain-db"
-          keychain_password=$(openssl rand -hex 32)
-          echo "::add-mask::$keychain_password"
-          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$certificate"
-          security create-keychain -p "$keychain_password" "$keychain"
-          security set-keychain-settings -lut 21600 "$keychain"
-          security unlock-keychain -p "$keychain_password" "$keychain"
-          security import "$certificate" -P "$APPLE_CERTIFICATE_PASSWORD" -f pkcs12 -k "$keychain" -T /usr/bin/codesign -T /usr/bin/security
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
-          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
-          security find-identity -v -p codesigning "$keychain" | grep -F -- "\"$APPLE_SIGNING_IDENTITY\"" > /dev/null
-          rm -f "$certificate"
-          xcrun notarytool history --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" > /dev/null
+        run: bash scripts/ci/install-developer-id.sh
+      - name: Sign and notarize the isolated Preview installer
+        if: needs.prepare.outputs.kind == 'preview'
+        env:
+          CRYSTAL_RELEASE_VARIANT: preview
+          VITE_ANALYTICS_MODE: local
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+        run: >-
+          node --import tsx scripts/ci/analytics-env.ts
+          bash scripts/ci/private-step.sh Packaging
+          pnpm --dir apps/native run release:package
+          --app-signing developer-id --updater-signing unsigned
       - name: Build and verify installer and authenticated updater
+        if: needs.prepare.outputs.kind == 'nightly'
         env:
           APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
@@ -303,8 +359,10 @@ jobs:
           pnpm --dir apps/native run release:package
           --app-signing developer-id --updater-signing signed
       - name: Prepare explicit public artifact allowlist
+        if: needs.prepare.outputs.kind == 'nightly'
         run: npm run ci -- artifacts
       - name: Upload only verified distribution artifacts
+        if: needs.prepare.outputs.kind == 'nightly'
         uses: actions/upload-artifact@v7.0.1
         with:
           name: crystal-macos-${{ matrix.arch }}
@@ -325,6 +383,25 @@ jobs:
             security list-keychains -d user -s "$HOME/Library/Keychains/login.keychain-db"
             security delete-keychain "$keychain"
           fi
+      # Keep the matrix GITHUB_TOKEN read-only. Only this upload gets a
+      # short-lived write token scoped to the distribution repository.
+      - name: Authorize Preview draft upload
+        if: needs.prepare.outputs.kind == 'preview'
+        id: preview-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.CRYSTAL_RELEASE_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.CRYSTAL_RELEASE_BOT_PRIVATE_KEY }}
+          owner: crystal-inc
+          repositories: crystal-releases
+          permission-contents: write
+      - name: Verify and attach only the Preview DMG to this run's draft
+        if: needs.prepare.outputs.kind == 'preview'
+        env:
+          PREVIEW_ID: ${{ needs.prepare.outputs.preview_id }}
+          PREVIEW_ATTEMPT: ${{ needs.prepare.outputs.preview_attempt }}
+          PREVIEW_TOKEN: ${{ steps.preview-token.outputs.token }}
+        run: npm run ci -- upload-preview
       - name: Remove private checkout and diagnostics
         if: always()
         run: |
@@ -335,10 +412,11 @@ jobs:
   nightly:
     name: Publish verified nightly installers
     needs: [prepare, build]
-    if: needs.prepare.outputs.kind == 'nightly'
+    if: "!cancelled() && needs.build.result == 'success' && needs.prepare.outputs.kind == 'nightly'"
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     permissions:
+      id-token: write
       contents: write
       actions: read
     concurrency:
@@ -363,6 +441,12 @@ jobs:
       - name: Publish nightly and update its channel pointer
         env:
           GH_TOKEN: ${{ github.token }}
+          CRYSTAL_RELEASE_NIGHTLY_NUMBER: ${{ needs.prepare.outputs.nightly_number }}
+          CRYSTAL_RELEASE_BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
+          CRYSTAL_RELEASE_BUILD_DATE: ${{ needs.prepare.outputs.build_date }}
+          CRYSTAL_RELEASE_DECISION_PUBLIC_KEY: ${{ vars.CRYSTAL_RELEASE_DECISION_PUBLIC_KEY }}
+          CRYSTAL_RELEASE_DECISION_PRIVATE_KEY: ${{ secrets.CRYSTAL_RELEASE_DECISION_PRIVATE_KEY }}
+          CRYSTAL_RELEASE_NOTIFY_URL: ${{ vars.CRYSTAL_RELEASE_NOTIFY_URL }}
           CRYSTAL_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           CRYSTAL_SOURCE_SHA: ${{ needs.prepare.outputs.commit }}
           CRYSTAL_ARTIFACTS_DIRECTORY: ${{ runner.temp }}/crystal-channel-artifacts
