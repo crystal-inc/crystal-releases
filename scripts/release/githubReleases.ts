@@ -15,6 +15,7 @@ import {
   type ReleaseArtifacts,
   type BuildRecord,
   type ChannelRecord,
+  channelSchema,
   type ReleaseChannel,
 } from "./channels.ts";
 import type { ReleaseRepository } from "./operations.ts";
@@ -33,18 +34,6 @@ const releaseSchema = z.object({
       digest: z.string().nullable(),
     }),
   ),
-});
-const contentSchema = z.object({
-  sha: z.string(),
-  content: z.string(),
-  encoding: z.literal("base64"),
-});
-const pointerSchema = z.object({
-  schemaVersion: z.literal(1),
-  channel: z.enum(["nightly", "latest", "stable"]),
-  buildId: buildIdSchema,
-  version: z.string(),
-  releaseTag: z.string(),
 });
 const releaseTag = (channel: ReleaseChannel, buildId: string) =>
   `${channel}-${buildIdSchema.parse(buildId)}`;
@@ -129,7 +118,11 @@ export class GithubReleaseRepository implements ReleaseRepository {
     }
     const child = spawn("gh", args, {
       stdio: "inherit",
-      env: { ...process.env, GH_TOKEN: this.token },
+      env: {
+        PATH: process.env.PATH,
+        HOME: process.env.HOME,
+        GH_TOKEN: this.token,
+      },
       timeout: 120_000,
     });
     const [code, signal] = await once(child, "close");
@@ -139,21 +132,139 @@ export class GithubReleaseRepository implements ReleaseRepository {
       );
   }
 
-  async current(channel: ReleaseChannel): Promise<string> {
-    const content = contentSchema.parse(
-      await this.api(
-        `${repositoryPath}/contents/channels/${channel}.json?ref=main`,
-      ),
-    );
-    const pointer = pointerSchema.parse(
-      JSON.parse(Buffer.from(content.content, "base64").toString("utf8")),
+  async createdAt(run: string) {
+    return z
+      .object({ created_at: z.string() })
+      .parse(
+        await this.api(
+          `${repositoryPath}/actions/runs/${buildIdSchema.parse(run)}`,
+        ),
+      ).created_at;
+  }
+
+  /** A single conditional ref update publishes both channel decisions and revocations. */
+  async commit(head: string, message: string, files: Record<string, string>) {
+    const input = {
+      branch: { repositoryNameWithOwner: repository, branchName: "main" },
+      expectedHeadOid: head,
+      message: { headline: message },
+      fileChanges: {
+        additions: Object.entries(files).map(([path, contents]) => ({
+          path,
+          contents: Buffer.from(contents).toString("base64"),
+        })),
+      },
+    };
+    return z
+      .object({
+        data: z.object({
+          createCommitOnBranch: z.object({
+            commit: z.object({ oid: z.string() }),
+          }),
+        }),
+      })
+      .parse(
+        await this.api("graphql", "POST", {
+          query:
+            "mutation Publish($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+          variables: { input },
+        }),
+      ).data.createCommitOnBranch.commit.oid;
+  }
+
+  async setLatest(build: BuildRecord | null, revision: number) {
+    const tag = build
+      ? releaseTag("stable", build.buildId)
+      : `stable-paused-${revision}`;
+    const current = await this.release(tag);
+    if (!build && !current) {
+      await this.api(`${repositoryPath}/releases`, "POST", {
+        tag_name: tag,
+        target_commitish: "main",
+        name: "Crystal downloads paused",
+        body: "Installers are temporarily unavailable. Please check back for the next verified release.",
+        make_latest: "true",
+      });
+    } else {
+      const selected = releaseSchema.parse(current);
+      if (
+        selected.draft ||
+        selected.prerelease ||
+        selected.tag_name !== tag ||
+        (!build && selected.assets.length)
+      )
+        throw new Error("Cannot select unverified GitHub Latest");
+      if (build) this.requireAssets(build, selected);
+      const latest = await this.api(`${repositoryPath}/releases/latest`);
+      if (!latest || releaseSchema.parse(latest).tag_name !== tag)
+        await this.api(`${repositoryPath}/releases/${selected.id}`, "PATCH", {
+          make_latest: "true",
+        });
+    }
+    const result = releaseSchema.parse(
+      await this.api(`${repositoryPath}/releases/latest`),
     );
     if (
-      pointer.channel !== channel ||
-      pointer.releaseTag !== releaseTag(channel, pointer.buildId)
+      result.tag_name !== tag ||
+      result.prerelease ||
+      result.draft ||
+      (!build && result.assets.length)
     )
-      throw new Error("Current channel pointer has unexpected provenance");
-    return pointer.buildId;
+      throw new Error("Unexpected GitHub Latest");
+    if (build) this.requireAssets(build, result);
+  }
+
+  private requireAssets(
+    build: BuildRecord,
+    release: z.infer<typeof releaseSchema>,
+  ) {
+    const manifest = Buffer.from(
+      json(
+        createUpdateManifest(build, {
+          kind: "static-http",
+          baseUrl: `https://github.com/${repository}/releases/download/${release.tag_name}`,
+        }),
+      ),
+    );
+    const approved = [
+      ...releaseAssets(build),
+      {
+        name: "latest.json",
+        size: manifest.length,
+        sha256: createHash("sha256").update(manifest).digest("hex"),
+      },
+    ];
+    if (
+      release.assets.some(
+        (file) =>
+          file.name.endsWith(".dmg") &&
+          !approved.some((asset) => asset.name === file.name),
+      )
+    )
+      throw new Error("Unapproved installer in release");
+    for (const asset of approved) {
+      if (
+        !release.assets.some(
+          (file) =>
+            file.name === asset.name &&
+            file.size === asset.size &&
+            file.digest === `sha256:${asset.sha256}`,
+        )
+      )
+        throw new Error("Release no longer contains the approved assets");
+    }
+  }
+
+  async verifyTarget(name: ReleaseChannel, build: BuildRecord) {
+    const tag = releaseTag(name, build.buildId);
+    const release = releaseSchema.parse(await this.release(tag));
+    if (
+      release.tag_name !== tag ||
+      release.draft ||
+      release.prerelease !== (name === "nightly")
+    )
+      throw new Error("Unexpected release flags");
+    this.requireAssets(build, release);
   }
 
   async read(channel: ReleaseChannel, buildId: string) {
@@ -196,6 +307,7 @@ export class GithubReleaseRepository implements ReleaseRepository {
         throw new Error(
           "Release metadata does not match the selected channel and build",
         );
+      this.requireAssets(build, release);
       const assets = releaseAssets(build);
       await this.gh([
         "release",
@@ -231,10 +343,11 @@ export class GithubReleaseRepository implements ReleaseRepository {
     artifacts: ReleaseArtifacts,
   ): Promise<void> {
     verifyArtifacts(build, artifacts);
-    const tag = releaseTag(channel.channel, build.buildId);
+    const name = channelSchema.parse(channel.channel);
+    const tag = releaseTag(name, build.buildId);
     const existing = await this.release(tag);
     if (existing !== null && !releaseSchema.parse(existing).draft) {
-      const published = await this.read(channel.channel, build.buildId);
+      const published = await this.read(name, build.buildId);
       if (
         json(published.build) !== json(build) ||
         published.channel.sourceChannel !== channel.sourceChannel
@@ -242,7 +355,6 @@ export class GithubReleaseRepository implements ReleaseRepository {
         throw new Error(
           "A published release cannot be replaced with different artifacts or provenance",
         );
-      await this.point(build, channel);
       return;
     }
     const directory = await mkdtemp(join(tmpdir(), "crystal-publication-"));
@@ -335,9 +447,8 @@ export class GithubReleaseRepository implements ReleaseRepository {
       await this.api(`${repositoryPath}/releases/${draft.id}`, "PATCH", {
         draft: false,
         prerelease: channel.channel !== "stable",
-        make_latest: channel.channel === "stable" ? "true" : "false",
+        make_latest: "false",
       });
-      await this.point(build, channel);
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
@@ -346,39 +457,7 @@ export class GithubReleaseRepository implements ReleaseRepository {
   private manifest(build: BuildRecord, channel: ChannelRecord) {
     return createUpdateManifest(build, {
       kind: "static-http",
-      baseUrl: `https://github.com/${repository}/releases/download/${releaseTag(channel.channel, build.buildId)}`,
-    });
-  }
-
-  private async point(
-    build: BuildRecord,
-    channel: ChannelRecord,
-  ): Promise<void> {
-    const path = `channels/${channel.channel}.json`;
-    const existing = await this.api(
-      `${repositoryPath}/contents/${path}?ref=main`,
-    );
-    const content = existing === null ? null : contentSchema.parse(existing);
-    if (content && channel.channel === "nightly") {
-      const current = pointerSchema.parse(
-        JSON.parse(Buffer.from(content.content, "base64").toString("utf8")),
-      );
-      // Slow older main builds must not move nightly backwards.
-      if (BigInt(current.buildId) > BigInt(build.buildId)) return;
-    }
-    const pointer = {
-      ...this.manifest(build, channel),
-      schemaVersion: 1,
-      channel: channel.channel,
-      buildId: build.buildId,
-      version: build.version,
-      releaseTag: releaseTag(channel.channel, build.buildId),
-    };
-    await this.api(`${repositoryPath}/contents/${path}`, "PUT", {
-      message: `Point ${channel.channel} at Crystal ${build.version} (build ${build.buildId})`,
-      branch: "main",
-      content: Buffer.from(json(pointer)).toString("base64"),
-      ...(content ? { sha: content.sha } : {}),
+      baseUrl: `https://github.com/${repository}/releases/download/${releaseTag(channelSchema.parse(channel.channel), build.buildId)}`,
     });
   }
 }

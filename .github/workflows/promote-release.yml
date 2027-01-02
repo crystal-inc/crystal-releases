@@ -1,79 +1,67 @@
-name: Promote Crystal release
-run-name: Promote build ${{ inputs.build_id || 'current' }} (${{ inputs.promotion }})
+name: Manage Crystal releases
+run-name: ${{ inputs.operation || 'Renew decisions' }}
 
 on:
+  schedule:
+    - cron: '17 4 * * *'
   workflow_dispatch:
     inputs:
-      promotion:
-        description: Promotion path
+      operation:
+        description: Channel operation
         type: choice
         options:
-          - nightly → latest
-          - latest → stable
-          - nightly → stable
-        default: nightly → latest
+          - Promote Nightly to Stable
+          - Rollback Stable
+          - Rollback Nightly
+          - Renew decisions
         required: true
       build_id:
-        description: Build ID from a channel release; leave empty for the current build in the selected source
+        description: Optional Nightly run for promotion only (defaults to Nightly at dispatch)
         type: string
         required: false
 
 permissions:
   contents: write
+  id-token: write
 
 concurrency:
   group: release-channels
   cancel-in-progress: false
 
 jobs:
-  promote:
-    name: Promote verified installers
+  publish:
+    if: github.ref == 'refs/heads/main'
+    name: Apply and verify channel decisions
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           ref: main
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v7.0.0
         with:
           node-version-file: .node-version
           package-manager-cache: false
-      - name: Install release tooling
-        run: npm ci --ignore-scripts
-      - name: Check types and promotion rules
+      - name: Check release tooling
         run: |
+          npm ci --ignore-scripts
           npm run check-types
           npm test
-      - name: Promote exactly the selected verified build
+      - name: Publish and reconcile
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TARGET: ${{ fromJSON('{"nightly → latest":"latest","latest → stable":"stable","nightly → stable":"stable"}')[inputs.promotion] }}
-          RELEASE_SOURCE: ${{ fromJSON('{"nightly → latest":"nightly","latest → stable":"latest","nightly → stable":"nightly"}')[inputs.promotion] }}
-          RELEASE_BUILD_ID: ${{ inputs.build_id }}
-        run: npm run release -- promote --target "$RELEASE_TARGET" --source "$RELEASE_SOURCE" --build "$RELEASE_BUILD_ID"
-
-  notify:
-    name: Notify connected apps about stable
-    needs: promote
-    if: inputs.promotion == 'latest → stable' || inputs.promotion == 'nightly → stable'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          ref: main
-          persist-credentials: false
-      - uses: actions/setup-node@v7.0.0
-        with:
-          node-version-file: .node-version
-          package-manager-cache: false
-      - name: Install notification tooling
-        run: npm ci --ignore-scripts
-      - name: Verify workflow identity and refresh stable
-        env:
+          CRYSTAL_RELEASE_DECISION_PRIVATE_KEY: ${{ secrets.CRYSTAL_RELEASE_DECISION_PRIVATE_KEY }}
+          CRYSTAL_RELEASE_DECISION_PUBLIC_KEY: ${{ vars.CRYSTAL_RELEASE_DECISION_PUBLIC_KEY }}
           CRYSTAL_RELEASE_NOTIFY_URL: ${{ vars.CRYSTAL_RELEASE_NOTIFY_URL }}
-        run: npm run ci -- notify-release
+          OPERATION: ${{ inputs.operation || 'Renew decisions' }}
+          RELEASE_BUILD_ID: ${{ inputs.build_id }}
+        run: |
+          case "$OPERATION" in
+            "Promote Nightly to Stable") npm run release -- promote --build "$RELEASE_BUILD_ID" ;;
+            "Rollback Stable") npm run release -- rollback-stable ;;
+            "Rollback Nightly") npm run release -- rollback-nightly ;;
+            "Renew decisions") npm run release -- renew ;;
+            *) exit 1 ;;
+          esac

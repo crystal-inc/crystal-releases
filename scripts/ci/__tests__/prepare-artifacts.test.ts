@@ -21,7 +21,17 @@ test("only verified installer, updater, signature and checksums leave the privat
   const updater = "Crystal_0.1.0_darwin-aarch64.app.tar.gz";
   const signature = Buffer.from("signature fixture").toString("base64");
   const updaterBytes = Buffer.from("signed archive");
-  const run = () =>
+  const key = Buffer.alloc(32, 1).toString("base64");
+  const releaseEnv = {
+    CRYSTAL_BUILD_KIND: "nightly",
+    GITHUB_RUN_ID: "123",
+    CRYSTAL_RELEASE_BUILD_ID: "123",
+    CRYSTAL_RELEASE_BUILD_NUMBER: "45",
+    CRYSTAL_RELEASE_NIGHTLY_NUMBER: "2",
+    CRYSTAL_RELEASE_BUILD_DATE: "20270102",
+    CRYSTAL_RELEASE_DECISION_PUBLIC_KEY: key,
+  };
+  const run = (extra: Record<string, string> = {}) =>
     spawnSync(
       process.execPath,
       [
@@ -37,6 +47,8 @@ test("only verified installer, updater, signature and checksums leave the privat
           CRYSTAL_RELEASE_VERSION: "0.1.0",
           CRYSTAL_SOURCE_SHA: commit,
           CRYSTAL_BUILD_ARCH: "aarch64",
+          ...releaseEnv,
+          ...extra,
         },
         encoding: "utf8",
       },
@@ -80,6 +92,33 @@ test("only verified installer, updater, signature and checksums leave the privat
       "must not leave CI",
     );
     await writeFile(metadataPath, JSON.stringify(metadata));
+    assert.notEqual(
+      run(releaseEnv).status,
+      0,
+      "old packages cannot become v2 releases",
+    );
+    await writeFile(
+      metadataPath,
+      JSON.stringify({
+        ...metadata,
+        buildId: "123",
+        buildNumber: 45,
+        nightlyNumber: 2,
+        buildDate: "20270102",
+        decisionPublicKey: key,
+      }),
+    );
+    assert.notEqual(
+      run({ ...releaseEnv, CRYSTAL_RELEASE_NIGHTLY_NUMBER: "3" }).status,
+      0,
+      "wrong ordinal",
+    );
+    assert.equal(run(releaseEnv).status, 0, "reserved identity");
+    assert.notEqual(
+      run({ CRYSTAL_BUILD_KIND: "preview" }).status,
+      0,
+      "even correctly signed packages must never enter public staging for Preview",
+    );
     const result = run();
     assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(

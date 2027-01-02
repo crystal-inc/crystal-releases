@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import test from "node:test";
+import { createUpdateManifest, releaseAssets } from "../channels.ts";
 import { GithubReleaseRepository } from "../githubReleases.ts";
 
 import { build, artifacts, nightly as channel } from "./fixtures.ts";
@@ -77,89 +78,31 @@ for (const corrupt of [false, true])
         prerelease: true,
         make_latest: "false",
       });
-      assert.equal(writes[1]?.path, "contents/channels/nightly.json");
+      assert.equal(writes.length, 1);
       assert.equal(manifest?.version, build.version);
       assert.deepEqual(manifest?.installationPolicy, { kind: "automatic" });
-      const pointer = JSON.parse(
-        Buffer.from(
-          (writes[1]!.body as { content: string }).content,
-          "base64",
-        ).toString("utf8"),
-      );
-      assert.deepEqual(pointer.platforms, manifest?.platforms);
       for (const [arch, updater] of Object.entries(build.updaters)) {
         assert.equal(
-          pointer.platforms[`darwin-${arch}`].signature,
+          (
+            manifest!.platforms as Record<
+              string,
+              { signature: string; url: string }
+            >
+          )[`darwin-${arch}`].signature,
           updater.signature,
         );
         assert.equal(
-          pointer.platforms[`darwin-${arch}`].url,
+          (
+            manifest!.platforms as Record<
+              string,
+              { signature: string; url: string }
+            >
+          )[`darwin-${arch}`].url,
           `https://github.com/crystal-inc/crystal-releases/releases/download/nightly-123/${updater.name}`,
         );
       }
     }
   });
-
-test("a slow old nightly cannot move the current channel backwards", async () => {
-  let created = false;
-  let assets: { name: string; size: number; digest: string }[] = [];
-  let pointerWrites = 0;
-  const repository = new GithubReleaseRepository("test-token", {
-    gh: (args) => {
-      if (args.includes("create")) created = true;
-      if (args.includes("upload"))
-        assets = args.slice(args.indexOf("--repo") + 2).map((path) => {
-          const file = readFileSync(path);
-          return {
-            name: path.split("/").at(-1)!,
-            size: file.length,
-            digest: `sha256:${createHash("sha256").update(file).digest("hex")}`,
-          };
-        });
-    },
-    fetch: async (url, options) => {
-      if (String(url).endsWith("/graphql"))
-        return Response.json({
-          data: {
-            repository: {
-              release: created
-                ? { databaseId: 1, tagName: "nightly-123" }
-                : null,
-            },
-          },
-        });
-      const path = String(url).split("crystal-releases/")[1]!;
-      if (options?.method === "GET") {
-        if (path.startsWith("contents/"))
-          return Response.json({
-            sha: "a".repeat(40),
-            encoding: "base64",
-            content: Buffer.from(
-              JSON.stringify({
-                schemaVersion: 1,
-                channel: "nightly",
-                buildId: "124",
-                version: "0.1.124",
-                releaseTag: "nightly-124",
-              }),
-            ).toString("base64"),
-          });
-        if (!created) return new Response(null, { status: 404 });
-        return Response.json({
-          id: 1,
-          draft: true,
-          prerelease: false,
-          tag_name: "nightly-123",
-          assets,
-        });
-      }
-      if (path.startsWith("contents/")) pointerWrites++;
-      return Response.json({});
-    },
-  });
-  await repository.publish(build, channel, artifacts);
-  assert.equal(pointerWrites, 0);
-});
 
 for (const changed of [false, true])
   test(`interrupted draft uploads resume only matching assets (${changed ? "changed" : "matching"})`, async () => {
@@ -224,15 +167,33 @@ for (const changed of [false, true])
       await publish;
       assert.equal(uploaded.length, 9);
       assert.equal(uploaded.includes("build.json"), false);
-      assert.deepEqual(writes, [
-        "releases/1",
-        "contents/channels/nightly.json",
-      ]);
+      assert.deepEqual(writes, ["releases/1"]);
     }
   });
 
 test("a published release is verified again and never overwritten on retry", async () => {
   const writes: string[] = [];
+  const manifest = Buffer.from(
+    JSON.stringify(
+      createUpdateManifest(build, {
+        kind: "static-http",
+        baseUrl:
+          "https://github.com/crystal-inc/crystal-releases/releases/download/nightly-123",
+      }),
+      null,
+      2,
+    ) + "\n",
+  );
+  const assets = releaseAssets(build).map((asset) => ({
+    name: asset.name,
+    size: asset.size,
+    digest: "sha256:" + asset.sha256,
+  }));
+  assets.push({
+    name: "latest.json",
+    size: manifest.length,
+    digest: "sha256:" + createHash("sha256").update(manifest).digest("hex"),
+  });
   const repository = new GithubReleaseRepository("test-token", {
     gh: (args) => {
       assert.equal(args[1], "download");
@@ -266,7 +227,7 @@ test("a published release is verified again and never overwritten on retry", asy
           draft: false,
           prerelease: true,
           tag_name: "nightly-123",
-          assets: [],
+          assets,
         });
       }
       writes.push(path);
@@ -274,7 +235,12 @@ test("a published release is verified again and never overwritten on retry", asy
     },
   });
   await repository.publish(build, channel, artifacts);
-  assert.deepEqual(writes, ["contents/channels/nightly.json"]);
+  assets.pop();
+  await assert.rejects(
+    repository.publish(build, channel, artifacts),
+    /approved assets/,
+  );
+  assert.deepEqual(writes, []);
 });
 
 test("a file transfer leaves the event loop free to notice closed connections", async (t) => {
@@ -311,4 +277,150 @@ test("a file transfer leaves the event loop free to notice closed connections", 
   });
   await assert.rejects(repository.read("nightly", "123"));
   assert.ok(turns > 5, `the event loop turned ${turns} times`);
+});
+
+test("one expected-head mutation commits both decisions and revocations, rejecting races", async () => {
+  const files = {
+    "channels/stable-v2.json": "stable",
+    "channels/nightly-v2.json": "nightly",
+    "channels/state.json": "revocations",
+  };
+  for (const conflict of [true, false]) {
+    let calls = 0;
+    const repo = new GithubReleaseRepository("test", {
+      fetch: async (url, options) => {
+        calls++;
+        assert.ok(String(url).endsWith("/graphql"));
+        const {
+          variables: { input },
+        } = JSON.parse(String(options?.body));
+        assert.equal(input.expectedHeadOid, "a".repeat(40));
+        assert.equal(input.branch.branchName, "main");
+        assert.deepEqual(
+          input.fileChanges.additions,
+          Object.entries(files).map(([path, value]) => ({
+            path,
+            contents: Buffer.from(value).toString("base64"),
+          })),
+        );
+        return Response.json(
+          conflict
+            ? { errors: [{ message: "head moved" }] }
+            : { data: { createCommitOnBranch: { commit: { oid: "new" } } } },
+        );
+      },
+    });
+    const commit = repo.commit("a".repeat(40), "publish", files);
+    if (conflict) await assert.rejects(commit);
+    else assert.equal(await commit, "new");
+    assert.equal(calls, 1);
+  }
+});
+
+test("GitHub Latest moves to the verified old tag, never a changed manifest or extra installer", async () => {
+  const tag = "stable-123";
+  const manifest = Buffer.from(
+    JSON.stringify(
+      createUpdateManifest(build, {
+        kind: "static-http",
+        baseUrl:
+          "https://github.com/crystal-inc/crystal-releases/releases/download/stable-123",
+      }),
+      null,
+      2,
+    ) + "\n",
+  );
+  for (const variant of ["valid", "changed", "extra"]) {
+    const assets = releaseAssets(build).map((asset) => ({
+      name: asset.name,
+      size: asset.size,
+      digest: "sha256:" + asset.sha256,
+    }));
+    assets.push({
+      name: "latest.json",
+      size: manifest.length,
+      digest:
+        "sha256:" +
+        createHash("sha256")
+          .update(variant === "changed" ? "different" : manifest)
+          .digest("hex"),
+    });
+    if (variant === "extra")
+      assets.push({ ...assets[0]!, name: "different.dmg" });
+    const selected = {
+      id: 1,
+      tag_name: tag,
+      prerelease: false,
+      draft: false,
+      assets,
+    };
+    let patches = 0;
+    const repo = new GithubReleaseRepository("test", {
+      fetch: async (url, options) => {
+        const endpoint = String(url);
+        if (endpoint.endsWith("/graphql"))
+          return Response.json({
+            data: { repository: { release: { databaseId: 1, tagName: tag } } },
+          });
+        if (endpoint.endsWith("/releases/latest"))
+          return Response.json(
+            patches ? selected : { ...selected, id: 2, tag_name: "stable-456" },
+          );
+        assert.ok(endpoint.endsWith("/releases/1"));
+        if (options?.method === "PATCH") {
+          assert.deepEqual(JSON.parse(String(options.body)), {
+            make_latest: "true",
+          });
+          patches++;
+        }
+        return Response.json(selected);
+      },
+    });
+    if (variant === "valid") {
+      await repo.setLatest(build, 3);
+      await repo.setLatest(build, 3);
+      assert.equal(patches, 1);
+    } else {
+      await assert.rejects(repo.setLatest(build, 3));
+      assert.equal(patches, 0);
+    }
+  }
+});
+
+test("paused GitHub Latest has no assets and can be reconciled in place", async () => {
+  const notice = {
+    id: 2,
+    tag_name: "stable-paused-7",
+    prerelease: false,
+    draft: false,
+    assets: [],
+  };
+  let creates = 0;
+  const repo = new GithubReleaseRepository("test", {
+    fetch: async (url, options) => {
+      const endpoint = String(url);
+      if (endpoint.endsWith("/graphql"))
+        return Response.json({
+          data: {
+            repository: {
+              release: creates
+                ? { databaseId: 2, tagName: notice.tag_name }
+                : null,
+            },
+          },
+        });
+      if (endpoint.endsWith("/releases")) {
+        assert.equal(options?.method, "POST");
+        assert.equal(JSON.parse(String(options.body)).make_latest, "true");
+        creates++;
+      } else
+        assert.ok(
+          endpoint.endsWith("/latest") || endpoint.endsWith("/releases/2"),
+        );
+      return Response.json(notice);
+    },
+  });
+  await repo.setLatest(null, 7);
+  await repo.setLatest(null, 7);
+  assert.equal(creates, 1);
 });

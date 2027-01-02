@@ -13,6 +13,10 @@ export const build = buildRecordSchema.parse({
   schemaVersion: 1,
   buildId: "123",
   version: "0.1.123",
+  buildDate: "20270102",
+  decisionPublicKey: Buffer.alloc(32, 1).toString("base64"),
+  buildNumber: 1,
+  nightlyNumber: 1,
   sourceCommit: "a".repeat(40),
   installers: Object.fromEntries(
     macosArchitectures.map((arch) => [

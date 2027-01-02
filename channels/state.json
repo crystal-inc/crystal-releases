@@ -1,0 +1,8 @@
+{
+  "highestStable": "1.0.20",
+  "minimumVersion": "1.0.0",
+  "allocations": [],
+  "blockedBuilds": [],
+  "nightly": { "revision": 0, "target": null, "history": [] },
+  "stable": { "revision": 0, "target": null, "history": [] }
+}

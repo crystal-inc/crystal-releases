@@ -3,81 +3,44 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
-import {
-  promoteBuild,
-  publishNightly,
-  type ReleaseRepository,
-} from "../operations.ts";
+import { preparePromotion, prepareNightly } from "../operations.ts";
 import { releaseAssets } from "../channels.ts";
 import { build, artifacts, nightly } from "./fixtures.ts";
 
-test("both promotion routes preserve every artifact and reject modified installers, archives and signatures", async () => {
-  for (const source of ["nightly", "latest"] as const) {
-    let publications = 0;
-    const sourceRecord =
-      source === "nightly"
-        ? nightly
-        : { ...nightly, channel: "latest", sourceChannel: "nightly" };
-    const repository: ReleaseRepository = {
-      current: async () => "123",
-      read: async (channel, id) => {
-        assert.equal(channel, source);
-        assert.equal(id, "123");
-        return { build, channel: sourceRecord, artifacts };
-      },
-      publish: async (record, channel, files) => {
-        publications++;
-        assert.deepEqual(record, build);
-        assert.equal(channel.channel, "stable");
-        assert.equal(channel.sourceChannel, source);
-        assert.deepEqual(files, artifacts);
-      },
-    };
-    const input = {
-      target: "stable" as const,
-      source,
-      buildId: "123",
-      actor: "maintainer",
-    };
-    await promoteBuild(input, repository);
-    assert.equal(publications, 1);
-    for (const asset of releaseAssets(build)) {
-      const corrupted: ReleaseRepository = {
-        ...repository,
+test("promotion preserves artifacts and rejects modified installers, archives and signatures", async () => {
+  const repository = {
+    read: async () => ({ build, channel: nightly, artifacts }),
+  };
+  const promotion = await preparePromotion("123", "maintainer", repository);
+  assert.deepEqual(promotion.build, build);
+  assert.deepEqual(promotion.artifacts, artifacts);
+  assert.equal(promotion.channel.channel, "stable");
+  for (const asset of releaseAssets(build)) {
+    await assert.rejects(
+      preparePromotion("123", "maintainer", {
         read: async () => ({
           build,
-          channel: sourceRecord,
-          artifacts: {
-            ...artifacts,
-            [asset.name]: Buffer.from("tampered artifact"),
-          },
+          channel: nightly,
+          artifacts: { ...artifacts, [asset.name]: Buffer.from("changed") },
         }),
-      };
-      await assert.rejects(promoteBuild(input, corrupted), /checksum/);
-      assert.equal(publications, 1);
-    }
+      }),
+      /checksum/,
+    );
   }
+  await assert.rejects(
+    preparePromotion("124", "maintainer", repository),
+    /different build/,
+  );
 });
 
 test("nightly requires complete checksummed installer, updater and signature for both architectures", async () => {
   const directory = await mkdtemp(join(tmpdir(), "crystal-nightly-test-"));
-  let publications = 0;
-  const repository: ReleaseRepository = {
-    current: async () => "123",
-    read: async () => {
-      throw new Error("nightly does not promote an earlier release");
-    },
-    publish: async (record, channel, files) => {
-      publications++;
-      assert.deepEqual(record, build);
-      assert.deepEqual(channel, nightly);
-      assert.deepEqual(files, artifacts);
-    },
-  };
   const input = {
-    buildId: "123",
-    version: "0.1.123",
-    sourceCommit: "a".repeat(40),
+    ...build,
+    buildNumber: 1,
+    nightlyNumber: 1,
+    buildDate: "20270102",
+    decisionPublicKey: build.decisionPublicKey!,
     actor: "builder",
     directory,
   };
@@ -95,20 +58,24 @@ test("nightly requires complete checksummed installer, updater and signature for
         assets.map((asset) => `${asset.sha256}  ${asset.name}\n`).join(""),
       );
     }
-    await publishNightly(input, repository);
-    assert.equal(publications, 1);
+    const result = await prepareNightly({
+      ...input,
+      buildNumber: 1,
+      buildDate: "20270102",
+      decisionPublicKey: build.decisionPublicKey!,
+    });
+    assert.deepEqual(result, { build, channel: nightly, artifacts });
     for (const asset of releaseAssets(build)) {
       const arch = asset.name.includes("aarch64") ? "aarch64" : "x86_64";
       await writeFile(
         join(directory, `crystal-macos-${arch}`, asset.name),
         "modified artifact",
       );
-      await assert.rejects(publishNightly(input, repository), /checksum/);
+      await assert.rejects(prepareNightly(input), /checksum/);
       await writeFile(
         join(directory, `crystal-macos-${arch}`, asset.name),
         artifacts[asset.name]!,
       );
-      assert.equal(publications, 1);
     }
     await rm(
       join(
@@ -117,30 +84,8 @@ test("nightly requires complete checksummed installer, updater and signature for
         `${build.updaters.x86_64.name}.sig`,
       ),
     );
-    await assert.rejects(publishNightly(input, repository));
-    assert.equal(publications, 1);
+    await assert.rejects(prepareNightly(input));
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
-});
-
-test("omitting a build selects current latest for stable and still checks its provenance", async () => {
-  const sources: string[] = [];
-  const repository: ReleaseRepository = {
-    current: async (source) => {
-      sources.push(source);
-      return "123";
-    },
-    read: async (source) => ({
-      build,
-      channel: { ...nightly, channel: source, sourceChannel: "nightly" },
-      artifacts,
-    }),
-    publish: async (record, channel) => {
-      assert.deepEqual(record, build);
-      assert.equal(channel.sourceChannel, "latest");
-    },
-  };
-  await promoteBuild({ target: "stable", actor: "maintainer" }, repository);
-  assert.deepEqual(sources, ["latest"]);
 });

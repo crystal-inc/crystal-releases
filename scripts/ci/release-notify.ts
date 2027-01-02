@@ -34,7 +34,8 @@ export async function notifyStableRelease(
     url: string;
     oidcUrl: string;
     oidcToken: string;
-    revision: string;
+    revision: string | number;
+    channel?: "stable" | "nightly";
   },
   request: typeof fetch = fetch,
 ): Promise<void> {
@@ -44,6 +45,10 @@ export async function notifyStableRelease(
     throw new Error("Release notification requires HTTPS");
   if (!input.oidcToken) throw new Error("OIDC request credential is missing");
   issuerRequest.searchParams.set("audience", audience.href);
+  if (input.channel) {
+    audience.searchParams.set("channel", input.channel);
+    audience.searchParams.set("v", "2");
+  }
   let issued: Response;
   try {
     issued = await request(issuerRequest, {
@@ -100,7 +105,9 @@ export async function notifyStableRelease(
         if (acknowledged.safeParse(body).success) return;
         lastFailure = new ReleaseNotificationError({
           operation: "notify",
-          reason: z.object({ revision: z.string() }).safeParse(body).success
+          reason: z
+            .object({ revision: z.union([z.string(), z.number()]) })
+            .safeParse(body).success
             ? "revision"
             : "response",
         });

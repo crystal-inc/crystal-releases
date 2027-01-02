@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 
 export const macosArchitectures = ["aarch64", "x86_64"] as const;
-export const channelSchema = z.enum(["nightly", "latest", "stable"]);
+export const channelSchema = z.enum(["nightly", "stable"]);
+const historicalChannel = z.enum(["nightly", "latest", "stable"]);
 export type ReleaseChannel = z.infer<typeof channelSchema>;
 export const buildIdSchema = z
   .string()
@@ -16,7 +17,7 @@ export const versionSchema = z
 export const signatureSchema = z
   .string()
   .min(1)
-  .max(8192)
+  .max(4096)
   .refine(
     (value) => Buffer.from(value, "base64").toString("base64") === value,
     "Updater signature must be canonical base64",
@@ -32,11 +33,35 @@ const assetSchema = z
   })
   .strict();
 
+export const buildDateSchema = z
+  .string()
+  .regex(/^\d{8}$/u)
+  .refine((value) => {
+    const date = new Date(
+      value.replace(/^(....)(..)(..)$/, "$1-$2-$3") + "T00:00:00Z",
+    );
+    return (
+      Number.isFinite(date.getTime()) &&
+      date.toISOString().slice(0, 10).replaceAll("-", "") === value
+    );
+  });
+export const publicKeySchema = signatureSchema.refine(
+  (value) => Buffer.from(value, "base64").length === 32,
+);
+export const identitySchema = z.object({
+  buildId: buildIdSchema,
+  buildDate: buildDateSchema,
+  nightlyNumber: z.number().int().safe().positive().max(999999),
+  buildNumber: z.number().int().safe().positive().max(999999),
+  decisionPublicKey: publicKeySchema,
+});
+
 /** This record describes one verified build. Promotions preserve it unchanged. */
 export const buildRecordSchema = z
   .object({
     schemaVersion: z.literal(1),
     buildId: buildIdSchema,
+    ...identitySchema.omit({ buildId: true }).partial().shape,
     version: versionSchema,
     sourceCommit: z
       .string()
@@ -57,6 +82,18 @@ export const buildRecordSchema = z
   })
   .strict()
   .superRefine((build, context) => {
+    if (
+      build.nightlyNumber !== undefined ||
+      build.buildNumber !== undefined ||
+      build.buildDate !== undefined ||
+      build.decisionPublicKey !== undefined
+    ) {
+      if (!identitySchema.safeParse(build).success)
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "Incomplete updater identity",
+        });
+    }
     for (const arch of macosArchitectures) {
       if (
         build.updaters[arch].name !==
@@ -81,9 +118,9 @@ export type BuildRecord = z.infer<typeof buildRecordSchema>;
 export const channelRecordSchema = z
   .object({
     schemaVersion: z.literal(1),
-    channel: channelSchema,
+    channel: historicalChannel,
     buildId: buildIdSchema,
-    sourceChannel: channelSchema.nullable(),
+    sourceChannel: historicalChannel.nullable(),
     actor: z.string().min(1),
   })
   .strict()
@@ -110,45 +147,24 @@ export const channelRecordSchema = z
   });
 export type ChannelRecord = z.infer<typeof channelRecordSchema>;
 
-export function promotionSource(
-  target: "latest" | "stable",
-  requested?: "latest" | "nightly",
-): "latest" | "nightly" {
-  switch (target) {
-    case "latest":
-      if (requested !== undefined && requested !== "nightly")
-        throw new Error("Latest must be promoted from nightly");
-      return "nightly";
-    case "stable":
-      return requested ?? "latest";
-  }
-}
-
 export function requirePromotion(
-  input: Readonly<{
-    target: "latest" | "stable";
-    source?: "latest" | "nightly";
-    sourceRecord: unknown;
-    build: unknown;
-    actor: string;
-  }>,
-): Readonly<{ build: BuildRecord; channel: ChannelRecord }> {
+  input: Readonly<{ sourceRecord: unknown; build: unknown; actor: string }>,
+) {
   const build = buildRecordSchema.parse(input.build);
+  identitySchema.parse(build);
   const source = channelRecordSchema.parse(input.sourceRecord);
-  // The default source is part of the target's policy, not a UI-only default.
-  const expectedSource = promotionSource(input.target, input.source);
-  if (source.channel !== expectedSource || source.buildId !== build.buildId)
-    throw new Error(
-      "Selected build does not belong to the selected source channel",
-    );
-  const channel = channelRecordSchema.parse({
-    schemaVersion: 1,
-    channel: input.target,
-    buildId: build.buildId,
-    sourceChannel: expectedSource,
-    actor: input.actor,
-  });
-  return { build, channel };
+  if (source.channel !== "nightly" || source.buildId !== build.buildId)
+    throw new Error("Selected build does not belong to nightly");
+  return {
+    build,
+    channel: channelRecordSchema.parse({
+      schemaVersion: 1,
+      channel: "stable",
+      buildId: build.buildId,
+      sourceChannel: "nightly",
+      actor: input.actor,
+    }),
+  };
 }
 
 export function verifyAsset(

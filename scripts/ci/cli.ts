@@ -8,15 +8,17 @@ import {
   notifyStableRelease,
 } from "./release-notify.ts";
 import { installAppleProvisioningProfile } from "./apple-provisioning-profile.ts";
+import { execFileSync } from "node:child_process";
+import { allocate, stateSchema } from "../release/state.ts";
+import { GithubReleaseRepository } from "../release/githubReleases.ts";
+import { json } from "../release/decisions.ts";
+import { identitySchema } from "../release/channels.ts";
+import { versionBumpSchema, type VersionBump } from "../release/versions.ts";
 import {
-  readNightlyBuildVersion,
-  type JsonRequestOptions,
-} from "./read-nightly-build.ts";
-import {
-  bumpVersion,
-  versionBumpSchema,
-  type VersionBump,
-} from "../release/versions.ts";
+  createPreviewDraft,
+  previewVersion,
+  uploadPreviewInstaller,
+} from "./preview.ts";
 import { versionSchema, signatureSchema } from "../release/channels.ts";
 
 const commitSchema = z
@@ -31,9 +33,18 @@ const sourceRefSchema = z
       value.trim() === value && !value.includes("..") && !value.includes("//"),
   );
 
+const previewBranch = sourceRefSchema
+  .transform((ref) => ref.replace(/^refs\/heads\//u, ""))
+  .pipe(sourceRefSchema)
+  .refine(
+    (branch) =>
+      !branch.startsWith("refs/") && !commitSchema.safeParse(branch).success,
+  );
+const previewKind = z.enum(["preview", "test"]);
+
 type BuildRequest = Readonly<{ sourceRef: string }> &
   (
-    | Readonly<{ kind: "test"; version: string }>
+    | Readonly<{ kind: "preview"; expectedCommit?: string }>
     | Readonly<{ kind: "nightly"; bump: VersionBump }>
   );
 
@@ -53,9 +64,8 @@ export function parseBuildRequest(
         .object({
           inputs: z.union([
             z.object({
-              source_ref: sourceRefSchema,
-              build_kind: z.literal("test").default("test"),
-              version: versionSchema,
+              source_ref: previewBranch.default("main"),
+              build_kind: previewKind.default("preview"),
             }),
             z.object({
               source_ref: sourceRefSchema,
@@ -71,8 +81,7 @@ export function parseBuildRequest(
         ? { sourceRef: inputs.source_ref, kind: "nightly", bump: inputs.bump }
         : {
             sourceRef: inputs.source_ref,
-            kind: "test",
-            version: inputs.version,
+            kind: "preview",
           };
     }
     case "repository_dispatch": {
@@ -90,8 +99,7 @@ export function parseBuildRequest(
               bump: versionBumpSchema.default("patch"),
             }),
             dispatchSourceSchema.extend({
-              build_kind: z.literal("test"),
-              version: versionSchema,
+              build_kind: previewKind,
             }),
           ]),
         })
@@ -104,7 +112,7 @@ export function parseBuildRequest(
       const sourceRef = payload.source_sha;
       return payload.build_kind === "nightly"
         ? { sourceRef, kind: "nightly", bump: payload.bump }
-        : { sourceRef, kind: "test", version: payload.version };
+        : { sourceRef: "main", kind: "preview", expectedCommit: sourceRef };
     }
     default:
       throw new Error("Unsupported build event");
@@ -125,48 +133,57 @@ export async function resolveBuildRequest(
   request: BuildRequest,
   token: string,
   requestFetch: RequestFetch = fetch,
-  channelReadToken?: string,
-  rerunBuildId?: string,
 ) {
   if (!token) throw new Error("Source token is missing");
-  const get = async (
-    path: string,
-    accessToken = token,
-    context = "Private source",
-    options: JsonRequestOptions = {},
-  ): Promise<unknown> => {
+  const get = async (path: string): Promise<unknown> => {
     const response = await requestFetch(
-      path === "graphql"
-        ? "https://api.github.com/graphql"
-        : `https://api.github.com/repos/${path}`,
+      `https://api.github.com/repos/${path}`,
       {
         headers: {
-          Authorization: `Bearer ${accessToken}`,
-          Accept: options.accept ?? "application/vnd.github+json",
+          Authorization: `Bearer ${token}`,
+          Accept: "application/vnd.github+json",
           "X-GitHub-Api-Version": "2026-03-10",
-          ...(options.body ? { "Content-Type": "application/json" } : {}),
         },
-        ...(options.body ? { method: "POST", body: options.body } : {}),
         signal: AbortSignal.timeout(30_000),
       },
     );
     if (!response.ok)
-      throw new Error(`${context} access failed (HTTP ${response.status})`);
+      throw new Error(`Private source access failed (HTTP ${response.status})`);
     try {
       return await response.json();
     } catch {
-      throw new Error(`${context} API response is invalid`);
+      throw new Error(`Private source API response is invalid`);
     }
   };
-  const source = z
-    .object({ sha: commitSchema })
-    .safeParse(
-      await get(
-        `crystal-inc/crystal/commits/${encodeURIComponent(request.sourceRef)}`,
-      ),
-    );
-  if (!source.success)
-    throw new Error("Source did not resolve to a complete commit SHA");
+  let commit: string;
+  if (request.kind === "preview") {
+    const branch = previewBranch.parse(request.sourceRef);
+    const head = z
+      .object({
+        name: z.literal(branch),
+        protected: z.boolean(),
+        commit: z.object({ sha: commitSchema }),
+      })
+      .parse(
+        await get(`crystal-inc/crystal/branches/${encodeURIComponent(branch)}`),
+      );
+    if (branch !== "main" && !head.protected)
+      throw new Error("Preview requires a protected source branch");
+    commit = head.commit.sha;
+    if (request.expectedCommit && commit !== request.expectedCommit)
+      throw new Error("Preview dispatch does not match main");
+  } else {
+    const source = z
+      .object({ sha: commitSchema })
+      .safeParse(
+        await get(
+          `crystal-inc/crystal/commits/${encodeURIComponent(request.sourceRef)}`,
+        ),
+      );
+    if (!source.success)
+      throw new Error("Source did not resolve to a complete commit SHA");
+    commit = source.data.sha;
+  }
   const helper = z
     .object({
       sha: commitSchema,
@@ -177,7 +194,7 @@ export async function resolveBuildRequest(
     })
     .safeParse(
       await get(
-        `crystal-inc/crystal/contents/.private/crystal-server?ref=${source.data.sha}`,
+        `crystal-inc/crystal/contents/.private/crystal-server?ref=${commit}`,
       ),
     );
   if (!helper.success)
@@ -189,55 +206,10 @@ export async function resolveBuildRequest(
     );
   if (!helperCommit.success)
     throw new Error("Pinned helper commit is unavailable");
-  let version: string;
-  if (request.kind === "nightly") {
-    if (!channelReadToken) throw new Error("Nightly channel token is missing");
-    if (rerunBuildId) {
-      const previousVersion = await readNightlyBuildVersion(
-        rerunBuildId,
-        source.data.sha,
-        (path, options) =>
-          get(path, channelReadToken, "Nightly retry", options),
-      );
-      if (previousVersion)
-        return {
-          commit: source.data.sha,
-          version: previousVersion,
-          kind: request.kind,
-        };
-    }
-    const configFile = z
-      .object({ encoding: z.literal("base64"), content: z.string() })
-      .safeParse(
-        await get(
-          "crystal-inc/crystal-releases/contents/channels/nightly.json?ref=main",
-          channelReadToken,
-          "Nightly channel",
-        ),
-      );
-    if (!configFile.success)
-      throw new Error("Published nightly version is unavailable");
-    let config: unknown;
-    try {
-      config = JSON.parse(
-        Buffer.from(configFile.data.content, "base64").toString("utf8"),
-      );
-    } catch {
-      throw new Error("Published nightly version is invalid");
-    }
-    const base = z
-      .object({
-        schemaVersion: z.literal(1),
-        channel: z.literal("nightly"),
-        version: versionSchema,
-      })
-      .safeParse(config);
-    if (!base.success) throw new Error("Published nightly version is invalid");
-    version = bumpVersion(base.data.version, request.bump);
-  } else {
-    version = request.version;
-  }
-  return { commit: source.data.sha, version, kind: request.kind };
+  return {
+    commit,
+    kind: request.kind,
+  };
 }
 
 function requiredEnv(name: string): string {
@@ -255,23 +227,61 @@ async function prepareBuildRequest(): Promise<void> {
     event,
     process.env.RELEASE_APP_SLUG,
   );
+  const run = requiredEnv("GITHUB_RUN_ID");
+  const state =
+    request.kind === "nightly"
+      ? stateSchema.parse(
+          JSON.parse(await readFile("channels/state.json", "utf8")),
+        )
+      : undefined;
+  const existing = state?.allocations.find((entry) => entry.buildId === run);
   const build = await resolveBuildRequest(
-    request,
+    existing ? { ...request, sourceRef: existing.sourceCommit } : request,
     requiredEnv("SOURCE_READ_TOKEN"),
-    fetch,
-    process.env.CHANNEL_READ_TOKEN,
-    Number(process.env.GITHUB_RUN_ATTEMPT) > 1
-      ? requiredEnv("GITHUB_RUN_ID")
-      : undefined,
   );
-  await appendFile(
-    requiredEnv("GITHUB_OUTPUT"),
-    `commit=${build.commit}\nversion=${build.version}\nkind=${build.kind}\n`,
-  );
-  if (request.kind === "nightly") {
+  const output = requiredEnv("GITHUB_OUTPUT");
+  await appendFile(output, `commit=${build.commit}\nkind=${request.kind}\n`);
+  if (request.kind === "nightly" && state) {
+    const repo = new GithubReleaseRepository(requiredEnv("CHANNEL_TOKEN"));
+    const allocation = allocate(state, {
+      buildId: run,
+      sourceCommit: build.commit,
+      bump: request.bump,
+      createdAt: await repo.createdAt(run),
+      decisionPublicKey: requiredEnv("CRYSTAL_RELEASE_DECISION_PUBLIC_KEY"),
+    });
+    if (!existing)
+      await repo.commit(
+        execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(),
+        `Reserve Nightly ${allocation.buildNumber} for run ${run}`,
+        { "channels/state.json": json(state) },
+      );
+    const { version, buildDate, buildNumber, nightlyNumber } = allocation;
+    await appendFile(
+      output,
+      `version=${version}\nnightly_number=${nightlyNumber}\nbuild_number=${buildNumber}\nbuild_date=${buildDate}\n`,
+    );
     await appendFile(
       requiredEnv("GITHUB_STEP_SUMMARY"),
-      `Nightly version: **${build.version}**. Requested bump: **${request.bump}**.\n`,
+      `Nightly **${version}-nightly.${buildDate}.${nightlyNumber}** (run ${run}).\n`,
+    );
+  } else {
+    const attempt = requiredEnv("GITHUB_RUN_ATTEMPT");
+    const { id, link } = await createPreviewDraft(
+      { run, attempt, commit: build.commit },
+      requiredEnv("CHANNEL_TOKEN"),
+    );
+    const review = request.sourceRef !== "main";
+    await appendFile(
+      output,
+      `version=${previewVersion}\npreview_id=${id}\npreview_attempt=${attempt}\nreview=${review}\n`,
+    );
+    await appendFile(
+      requiredEnv("GITHUB_STEP_SUMMARY"),
+      `Crystal Preview from crystal-inc/crystal at \`${build.commit}\`. [Open draft preview-${run}-${attempt}](${link}). Wait for both Mac builds, then download \`aarch64\` for Apple Silicon or \`x86_64\` for Intel.\n` +
+        (review
+          ? "Review this exact commit before approving release-preview. Paste the full commit SHA as the approval comment.\n"
+          : ""),
     );
   }
   console.log("Source commit and pinned helper access verified.");
@@ -315,12 +325,10 @@ async function prepareCacheInputs(): Promise<void> {
       "apps/native/src-tauri/Cargo.lock",
       "packages/render-core/Cargo.lock",
       "packages/plugins/plugin-runtime-native/Cargo.lock",
-    ].map(
-      async (name): Promise<[string, Buffer]> => [
-        name,
-        await readFile(join(source, name)),
-      ],
-    ),
+    ].map(async (name): Promise<[string, Buffer]> => [
+      name,
+      await readFile(join(source, name)),
+    ]),
   );
   await appendFile(
     requiredEnv("GITHUB_OUTPUT"),
@@ -337,6 +345,8 @@ async function prepareCacheInputs(): Promise<void> {
 }
 
 async function prepareArtifacts(): Promise<void> {
+  if (requiredEnv("CRYSTAL_BUILD_KIND") !== "nightly")
+    throw new Error("Only Nightly artifacts may be staged for public upload");
   const result = z
     .object({
       CRYSTAL_RELEASE_VERSION: versionSchema,
@@ -368,6 +378,19 @@ async function prepareArtifacts(): Promise<void> {
     .safeParse(metadata);
   if (!build.success)
     throw new Error("Artifact metadata does not match the requested build");
+  const identity = identitySchema.parse(metadata);
+  if (
+    identity.buildId !== requiredEnv("GITHUB_RUN_ID") ||
+    identity.buildId !== requiredEnv("CRYSTAL_RELEASE_BUILD_ID") ||
+    String(identity.nightlyNumber) !==
+      requiredEnv("CRYSTAL_RELEASE_NIGHTLY_NUMBER") ||
+    String(identity.buildNumber) !==
+      requiredEnv("CRYSTAL_RELEASE_BUILD_NUMBER") ||
+    identity.buildDate !== requiredEnv("CRYSTAL_RELEASE_BUILD_DATE") ||
+    identity.decisionPublicKey !==
+      requiredEnv("CRYSTAL_RELEASE_DECISION_PUBLIC_KEY")
+  )
+    throw new Error("Packaged updater differs from reserved identity");
   const stem = `Crystal_${version}_darwin-${arch}`;
   const readArtifact = async (name: string) => ({
     name,
@@ -424,7 +447,7 @@ async function prepareReleaseNotification(): Promise<void> {
 export async function runCiCli(args: readonly string[]): Promise<void> {
   if (args.length !== 1)
     throw new Error(
-      "Expected one CI command: request, cache, apple-profile, artifacts or notify-release",
+      "Expected one CI command: request, cache, apple-profile, artifacts, upload-preview or notify-release",
     );
   switch (args[0]) {
     case "request":
@@ -435,6 +458,23 @@ export async function runCiCli(args: readonly string[]): Promise<void> {
       return prepareReleaseNotification();
     case "artifacts":
       return prepareArtifacts();
+    case "upload-preview":
+      if (
+        requiredEnv("CRYSTAL_BUILD_KIND") !== "preview" ||
+        requiredEnv("CRYSTAL_RELEASE_VERSION") !== previewVersion
+      )
+        throw new Error("Expected a Preview build");
+      return uploadPreviewInstaller(
+        {
+          run: requiredEnv("GITHUB_RUN_ID"),
+          attempt: requiredEnv("PREVIEW_ATTEMPT"),
+          draftId: requiredEnv("PREVIEW_ID"),
+          commit: requiredEnv("CRYSTAL_SOURCE_SHA"),
+          arch: requiredEnv("CRYSTAL_BUILD_ARCH"),
+          directory: join(requiredEnv("RUNNER_TEMP"), "crystal-release"),
+        },
+        requiredEnv("PREVIEW_TOKEN"),
+      );
     case "apple-profile":
       return installAppleProvisioningProfile({
         encodedProfile: requiredEnv("APPLE_PROVISIONING_PROFILE_BASE64"),
